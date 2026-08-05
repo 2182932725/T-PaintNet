@@ -411,62 +411,73 @@ class PaintedKittiDataset(DatasetTemplate):
             gt_boxes_camera = np.concatenate([loc, dims, rots[..., np.newaxis]], axis=1).astype(np.float32)
             gt_boxes_lidar = box_utils.boxes3d_kitti_camera_to_lidar(gt_boxes_camera, calib)
 
-# ===== 文本特征对齐部分 =====
-            text_feats = None
-            if 'text_sentence_features' in annos:
-                text_feats = annos['text_sentence_features']
-                # 确保和 gt_boxes 一一对应
-                if len(text_feats) != len(gt_boxes_lidar):
-                    print(f"[WARN] Frame {info['point_cloud']['lidar_idx']} text_features len={len(text_feats)}, "
-                        f"gt_boxes={len(gt_boxes_lidar)} -> 截断或补齐！")
-                    min_len = min(len(text_feats), len(gt_boxes_lidar))
-                    text_feats = text_feats[:min_len]
-                    gt_boxes_lidar = gt_boxes_lidar[:min_len]
-                    gt_names = gt_names[:min_len]
-            
-            #词特征部分
-            token_feats = None
-            if 'text_token_features' in annos:
-                token_feats = annos['text_token_features']
-            # 确保与目标框长度一致
-            num_gt = len(gt_boxes_lidar)
-            if token_feats is not None and len(token_feats) != num_gt:
-                token_feats = token_feats[:num_gt]
+            # ===== 文本特征对齐 =====
+            text_feats = annos.get('text_sentence_features', None)
+            token_feats = annos.get('text_token_features', None)
+
+            # 1) 与 gt_boxes/gt_names 对齐（截断到最短长度）
+            num_gt_all = len(gt_boxes_lidar)
+            if text_feats is not None:
+                text_feats = np.asarray(text_feats, dtype=np.float32)
+                if len(text_feats) != num_gt_all:
+                    m = min(len(text_feats), num_gt_all)
+                    text_feats = text_feats[:m]
+                    gt_boxes_lidar = gt_boxes_lidar[:m]
+                    gt_names = gt_names[:m]
+                    num_gt_all = m
             if token_feats is not None:
-                # token_feats 是 List[np.ndarray(L_i, D)], 长度不一，需要padding
-                max_len = max(feat.shape[0] for feat in token_feats)
-                token_feats_padded = np.zeros((num_gt, max_len, token_feats[0].shape[1]), dtype=np.float32)
+                # token_feats: list of np.ndarray(L_i, D_w)
+                if len(token_feats) != num_gt_all:
+                    token_feats = list(token_feats[:num_gt_all])
+                else:
+                    token_feats = list(token_feats)
+
+            # 2) 先按 class_names 过滤，让 text_feats 与 gt_boxes 索引持续一致
+            #(这里做过 filter 后, prepare_data 里的 keep_arrays_by_name 就是 no-op)
+            keep_mask = np.array([n in self.class_names for n in gt_names], dtype=bool)
+            gt_names = gt_names[keep_mask]
+            gt_boxes_lidar = gt_boxes_lidar[keep_mask]
+            if text_feats is not None:
+                text_feats = text_feats[keep_mask]
+            if token_feats is not None:
+                token_feats = [tf for tf, k in zip(token_feats, keep_mask) if k]
+
+            num_orig_gt = int(len(gt_boxes_lidar))
+
+            # 3) padding token_feats
+            if token_feats is not None and num_orig_gt > 0:
+                max_len = max((tf.shape[0] for tf in token_feats), default=1)
+                token_dim = token_feats[0].shape[1]
+                token_feats_padded = np.zeros((num_orig_gt, max_len, token_dim), dtype=np.float32)
                 for i, feat in enumerate(token_feats):
                     token_feats_padded[i, :feat.shape[0], :] = feat
-                input_dict['text_token_features'] = torch.tensor(token_feats_padded, dtype=torch.float32)
-
-
-            
-
-
+            else:
+                token_feats_padded = None
 
             input_dict.update({
                 'gt_names': gt_names,
-                'gt_boxes': gt_boxes_lidar
+                'gt_boxes': gt_boxes_lidar,
             })
-            if text_feats is not None:
-                input_dict['text_sentence_features'] = torch.tensor(text_feats, dtype=torch.float32)
-
-            # # ✅ 多目标的文本特征
-            # if 'text_features' in annos:
-            #     text_feats = annos['text_features']  # shape = [num_obj, D]
-            #     text_feats = torch.tensor(text_feats, dtype=torch.float32)
-
-            #     # 全局的文本特征
-            #     text_global = text_feats.mean(dim=0, keepdim=False)  # [D]
-            #     input_dict['text_features'] = text_global
-
-
+            # 始终写入 text 特征（若无对应目标则给出空张量占位），
+            # 这样 collate_batch里 batch 内 key一致，不会 KeyError
+            TEXT_FEAT_DIM = self.dataset_cfg.get('TEXT_FEAT_DIM', 384)
+            WORD_FEAT_DIM = self.dataset_cfg.get('WORD_FEAT_DIM', 768)
+            if text_feats is not None and num_orig_gt > 0:
+                input_dict['text_sentence_features'] = np.asarray(text_feats, dtype=np.float32)
+            else:
+                input_dict['text_sentence_features'] = np.zeros((0, TEXT_FEAT_DIM), dtype=np.float32)
+            if token_feats_padded is not None:
+                input_dict['text_token_features'] = token_feats_padded
+            else:
+                input_dict['text_token_features'] = np.zeros((0, 1, WORD_FEAT_DIM), dtype=np.float32)
+            input_dict['num_orig_gt'] = np.array(num_orig_gt, dtype=np.int64)
 
             road_plane = self.get_road_plane(sample_idx)
             if road_plane is not None:
                 input_dict['road_plane'] = road_plane
 
+        # 让 text特征跟随 prepare_data 一起流过所有 augmentor / processor,
+        # 其中 mask_points_and_boxes_outside_range 已同步维护 text 特征与 num_orig_gt
         data_dict = self.prepare_data(data_dict=input_dict)
         
         # points = data_dict['points']

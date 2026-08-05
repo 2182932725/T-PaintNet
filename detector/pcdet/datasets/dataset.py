@@ -172,35 +172,43 @@ class DatasetTemplate(torch_data.Dataset):
                     for k in range(batch_size):
                         batch_gt_boxes3d[k, :val[k].__len__(), :] = val[k]
                     ret[key] = batch_gt_boxes3d
-                # ✅ 新增: text_features 同样 pad 成统一长度
+                #✅ 新增: text_features 同样 pad 成统一长度
                 elif key in ['text_sentence_features']:
-                    max_gt = max([len(x) for x in val])
-                    feat_dim = val[0].shape[-1]
+                    max_gt = max([len(x) for x in val] + [1])
+                    feat_dim = None
+                    for x in val:
+                        if x.ndim >= 2 and x.shape[-1] > 0:
+                            feat_dim = x.shape[-1]
+                            break
+                    if feat_dim is None:
+                        feat_dim = 384
                     batch_text_feats = np.zeros((batch_size, max_gt, feat_dim), dtype=np.float32)
                     for k in range(batch_size):
                         cur_feats = val[k]
-                        batch_text_feats[k, :len(cur_feats), :] = cur_feats
+                        if len(cur_feats) > 0:
+                            batch_text_feats[k, :len(cur_feats), :] = cur_feats
                     ret[key] = batch_text_feats
                 # ✅ 新增：对词特征 padding
                 elif key in ['text_token_features']:
                     # val: list of [N_i, L_i, D]  (每帧目标数和词数都不同)
-                    # 计算最大目标数和最大词数
-                    max_N = max([v.shape[0] for v in val])
-                    max_L = max([v.shape[1] for v in val])
-                    feat_dim = val[0].shape[-1]
-
-                    padded_batch = []
+                    max_N = max([v.shape[0] for v in val] + [1])
+                    max_L = max([v.shape[1] for v in val] + [1])
+                    feat_dim = None
                     for v in val:
-                        N, L, D = v.shape
-                        # pad 词维度
-                        pad_L = np.zeros((N, max_L - L, D), dtype=np.float32) if L < max_L else np.zeros((0, 0, 0), dtype=np.float32)
-                        v_pad_L = np.concatenate([v, pad_L], axis=1) if L < max_L else v
-                        # pad 目标维度
-                        pad_N = np.zeros((max_N - N, max_L, D), dtype=np.float32) if N < max_N else np.zeros((0, 0, 0), dtype=np.float32)
-                        v_padded = np.concatenate([v_pad_L, pad_N], axis=0) if N < max_N else v_pad_L
-                        padded_batch.append(v_padded)
+                        if v.ndim >= 3 and v.shape[-1] > 0:
+                            feat_dim = v.shape[-1]
+                            break
+                    if feat_dim is None:
+                        feat_dim = 384
 
-                    ret[key] = np.stack(padded_batch, axis=0)  # [B, max_N, max_L, D]
+                    padded = np.zeros((batch_size, max_N, max_L, feat_dim), dtype=np.float32)
+                    for k in range(batch_size):
+                        v = val[k]
+                        if v.shape[0] > 0 and v.shape[1] > 0:
+                            padded[k, :v.shape[0], :v.shape[1], :] = v
+                    ret[key] = padded
+                elif key in ['num_orig_gt']:
+                    ret[key] = np.stack(val, axis=0).astype(np.int64)
                 else:
                     ret[key] = np.stack(val, axis=0)
             except:

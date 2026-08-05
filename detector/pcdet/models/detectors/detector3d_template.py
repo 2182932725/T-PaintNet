@@ -8,6 +8,7 @@ from .. import backbones_2d, backbones_3d, dense_heads, roi_heads
 from ..backbones_2d import map_to_bev
 from ..backbones_3d import pfe, vfe
 from ..model_utils import model_nms_utils
+from .. import fusion_modules
 
 
 class Detector3DTemplate(nn.Module):
@@ -21,7 +22,7 @@ class Detector3DTemplate(nn.Module):
 
         self.module_topology = [
             'vfe', 'backbone_3d', 'map_to_bev_module', 'pfe',
-            'backbone_2d', 'dense_head',  'point_head', 'roi_head'
+            'backbone_2d', 'mm_fusion', 'dense_head', 'point_head', 'roi_head'
         ]
 
     @property
@@ -99,6 +100,18 @@ class Detector3DTemplate(nn.Module):
         model_info_dict['module_list'].append(backbone_2d_module)
         model_info_dict['num_bev_features'] = backbone_2d_module.num_bev_features
         return backbone_2d_module, model_info_dict
+
+    def build_mm_fusion(self, model_info_dict):
+        if self.model_cfg.get('MM_FUSION', None) is None:
+            return None, model_info_dict
+        mm_fusion_module = fusion_modules.__all__[self.model_cfg.MM_FUSION.NAME](
+            model_cfg=self.model_cfg.MM_FUSION,
+            input_channels=model_info_dict['num_bev_features']
+        )
+        model_info_dict['module_list'].append(mm_fusion_module)
+        # 保持通道数不变（融合模块 out_proj 投影回 input_channels）
+        model_info_dict['num_bev_features'] = mm_fusion_module.num_bev_features
+        return mm_fusion_module, model_info_dict
 
     def build_pfe(self, model_info_dict):
         if self.model_cfg.get('PFE', None) is None:

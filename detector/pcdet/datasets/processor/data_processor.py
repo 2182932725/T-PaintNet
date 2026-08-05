@@ -26,6 +26,27 @@ class DataProcessor(object):
                 data_dict['gt_boxes'], self.point_cloud_range, min_num_corners=config.get('min_num_corners', 1)
             )
             data_dict['gt_boxes'] = data_dict['gt_boxes'][mask]
+
+            # 同步维护 text_sentence_features / text_token_features / num_orig_gt
+            # text 特征仅覆盖前 num_orig_gt 个原始 GT，删除 gt_box 时同步删除对应text
+            if 'text_sentence_features' in data_dict and 'num_orig_gt' in data_dict:
+                n_orig = int(data_dict['num_orig_gt']) if np.isscalar(data_dict['num_orig_gt']) \
+                    else int(np.asarray(data_dict['num_orig_gt']).item())
+                if n_orig > 0:
+                    # mask 前 n_orig 位对应原始 GT
+                    orig_mask = mask[:n_orig] if len(mask) >= n_orig else mask
+                    # sentence
+                    ts = data_dict['text_sentence_features']
+                    if len(ts) >= len(orig_mask):
+                        data_dict['text_sentence_features'] = ts[:len(orig_mask)][orig_mask]
+                    # token
+                    if 'text_token_features' in data_dict:
+                        tt = data_dict['text_token_features']
+                        if len(tt) >= len(orig_mask):
+                            data_dict['text_token_features'] = tt[:len(orig_mask)][orig_mask]
+                    # 更新 num_orig_gt
+                    new_n_orig = int(orig_mask.sum())
+                    data_dict['num_orig_gt'] = np.array(new_n_orig, dtype=np.int64)
         return data_dict
 
     def shuffle_points(self, data_dict=None, config=None):

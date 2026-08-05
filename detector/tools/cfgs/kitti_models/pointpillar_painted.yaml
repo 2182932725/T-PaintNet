@@ -75,6 +75,21 @@ MODEL:
         UPSAMPLE_STRIDES: [1, 2, 4]
         NUM_UPSAMPLE_FILTERS: [128, 128, 128]
 
+    # 多模态融合模块 (Sentence Cross-Attn + LiDAR FFN + Word Gated + Word Cross-Attn + 门控融合)
+    # 注: 不做 BEV self-attn (H*W 太大，O((HW)^2) 会 OOM)
+    MM_FUSION:
+        NAME: MMFusion
+        D_MODEL: 128           # 融合内部维度，降低以节省显存（BEV Q 序列长度=H*W 很大）
+        TEXT_DIM: 384          # BERT sentence feature 维度 (MiniLM-L6-v2)
+        WORD_DIM: 768          # BERT word token feature 维度 (bert-base-uncased)
+        NUM_HEADS: 4
+        DROPOUT: 0.1
+        USE_WORD_BRANCH: True
+        DOWN_STRIDE: 4         # BEV 在 attention 前下采样 4x, Q 长度=HW/16, 显存降到约 1/16
+
+    # Target-level alignment loss 权重
+    TEXT_LOSS_WEIGHT: 0.5
+
     DENSE_HEAD:
         NAME: AnchorHeadSingle
         CLASS_AGNOSTIC: False

@@ -71,10 +71,5 @@ class AnchorHeadSingle(AnchorHeadTemplate):
             data_dict['batch_cls_preds'] = batch_cls_preds
             data_dict['batch_box_preds'] = batch_box_preds
             data_dict['cls_preds_normalized'] = False
-        
-        #文本损失部分
-        anchor_feats=spatial_features_2d.permute(0,2,3,1).contiguous()
-        data_dict['anchor_feats']=anchor_feats
-        data_dict['box_cls_labels']=self.forward_ret_dict['box_cls_labels']
 
         return data_dict
