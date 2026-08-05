@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+
+# 训练输出 / 日志 / 权重
+detector/output/
+detector/output-*
+detector/logs/
+detector/tools/log_*.txt
+*.pth
+*.ckpt
+*.bin
+*.npy
+detector/vis_output/
+detector/vis_output-*
+
+# 数据集（KITTI 通常几十GB，绝对别提交）
+detector/data/
+data/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+
+painting/mmseg/
+search_code/
+CLIP/
+spconv/
