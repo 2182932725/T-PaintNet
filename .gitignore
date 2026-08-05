@@ -15,6 +15,7 @@ detector/tools/log_*.txt
 *.ckpt
 *.bin
 *.npy
+*.pkl
 detector/vis_output/
 detector/vis_output-*
 
@@ -31,3 +32,5 @@ painting/mmseg/
 search_code/
 CLIP/
 spconv/
+figures/
+detector/docs/
