@@ -192,20 +192,24 @@ class DatasetTemplate(torch_data.Dataset):
                 elif key in ['text_token_features']:
                     # val: list of [N_i, L_i, D]  (每帧目标数和词数都不同)
                     max_N = max([v.shape[0] for v in val] + [1])
-                    max_L = max([v.shape[1] for v in val] + [1])
+                    max_L_raw = max([v.shape[1] for v in val] + [1])
+                    # 长度上限截断: 防止极端长句 * 大量目标导致融合模块 OOM
+                    MAX_WORD_TOKENS = 24
+                    max_L = min(max_L_raw, MAX_WORD_TOKENS)
                     feat_dim = None
                     for v in val:
                         if v.ndim >= 3 and v.shape[-1] > 0:
                             feat_dim = v.shape[-1]
                             break
                     if feat_dim is None:
-                        feat_dim = 384
+                        feat_dim = 768
 
                     padded = np.zeros((batch_size, max_N, max_L, feat_dim), dtype=np.float32)
                     for k in range(batch_size):
                         v = val[k]
                         if v.shape[0] > 0 and v.shape[1] > 0:
-                            padded[k, :v.shape[0], :v.shape[1], :] = v
+                            cur_L = min(v.shape[1], max_L)
+                            padded[k, :v.shape[0], :cur_L, :] = v[:, :cur_L, :]
                     ret[key] = padded
                 elif key in ['num_orig_gt']:
                     ret[key] = np.stack(val, axis=0).astype(np.int64)
