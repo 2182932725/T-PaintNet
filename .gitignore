@@ -28,6 +28,10 @@ data/
 .idea/
 .DS_Store
 
+# 第三方库（源码保留在本地，但不纳入主仓库跟踪）
+CLIP/
+spconv/
+
 painting/mmseg/
 search_code/
 CLIP/
