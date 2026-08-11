@@ -108,6 +108,11 @@ class Detector3DTemplate(nn.Module):
             model_cfg=self.model_cfg.MM_FUSION,
             input_channels=model_info_dict['num_bev_features']
         )
+        # 方案三: 把 point_cloud_range挂到模块上,供前景 target 生成使用
+        pcr = model_info_dict.get('point_cloud_range', None)
+        if pcr is not None:
+            pcr_t = torch.as_tensor(pcr, dtype=torch.float32)
+            mm_fusion_module.register_buffer('_point_cloud_range', pcr_t, persistent=False)
         model_info_dict['module_list'].append(mm_fusion_module)
         # 保持通道数不变（融合模块 out_proj 投影回 input_channels）
         model_info_dict['num_bev_features'] = mm_fusion_module.num_bev_features

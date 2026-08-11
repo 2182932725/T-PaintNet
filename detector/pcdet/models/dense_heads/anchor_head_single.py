@@ -62,6 +62,8 @@ class AnchorHeadSingle(AnchorHeadTemplate):
                 gt_boxes=data_dict['gt_boxes']
             )
             self.forward_ret_dict.update(targets_dict)
+            # 供困难样本加权 loss 使用（按 gt_ids 查 GT 尺寸）
+            self.forward_ret_dict['gt_boxes'] = data_dict['gt_boxes']
 
         if not self.training or self.predict_boxes_when_training:
             batch_cls_preds, batch_box_preds = self.generate_predicted_boxes(

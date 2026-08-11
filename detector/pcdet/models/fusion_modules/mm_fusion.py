@@ -2,33 +2,42 @@
 Multimodal Fusion Module.
 
 结构（对齐框架图右侧）:
-    LiDAR BEV Feature (B, C_l, H, W)                       ┐
+    LiDAR BEV Feature (B, C_l, H, W)                ┐
        │  → 展平为 (B, H*W, C_l)                            │
        │                                                    │
        ▼                                                    │
     Sentence Cross-Attn  (Q=LiDAR, K/V=Sentence(B,N_s,C_t)) │
        │                                                    │
        ▼                                                    │
-    Self-Attn│
+    Self-Attn                │
        │                                                    │
-       ├────────────────────────────┐                        │
-       │                │                        │
-       │            Word Feature (B, N_w, C_w)               │
-       │                │                                    │
-       │                ▼                                    │
-       │              FFN                                    │
-       │                │                                    │
-       │                ▼                                    │
-       │       Gated Semantics(σ)  ──逐词门控挑选           │
-       │                │                                    │
-       ▼                ▼                                    │
-    Word Cross-Attn (Q=LiDAR, K/V=Gated Word)                │
-       │                                                     │
-       ▼                                                     │
+       ├────────────────────────────┐                       │
+       │                            │                       │
+       │            Word Feature (B, N_w, C_w)              │
+       │                            │                       │
+       │                ▼                       │
+       │                          FFN                       │
+       │                            │                       │
+       │                            ▼                       │
+       │Gated Semantics(σ)  ──逐词门控挑选  │
+       │                            │                       │
+       ▼                            ▼                       │
+    Word Cross-Attn (Q=LiDAR, K/V=Gated Word)│
+       │                                                    │
+       ▼                                                    │
     Gate Fusion  (⊗ + FFN)  → (B, H*W, C_l)                │
-       │                                                     │
-       ▼                                                     │
-    reshape back → (B, C_l, H, W)                            │
+       │                                                    │
+       ▼                                                    │
+    reshape back → (B, C_l, H, W)
+
+方案三 - Top-K 前景稀疏融合 (可选,USE_TOPK_SPARSE=True 启用):
+    1) 一个 1x1 Conv 头在 bev_lr 上预测每像素前景概率 p_fg (Bx1xHsxWs)
+    2) 训练时用 GT boxes 投影到 bev_lr 得到二值 mask，做 sigmoid BCE 监督
+       loss 通过 batch_dict['topk_fg_loss'] 传给 detector 主loss
+    3) 每帧按 p_fg 取top-K 个位置作为 Query;
+       其它位置保留原 lidar_seq 特征
+    4) cross-attn 只在 K 个 Query 上做, Q/KV 复杂度从 O(HW * N) 降到 O(K * N)
+       显著节省显存，可解锁 word 分支 + 减小 DOWN_STRIDE
 
 外部只需要:
     batch_dict['spatial_features_2d']       (B, C, H, W)     ← 来自 BACKBONE_2D
@@ -75,6 +84,11 @@ class MMFusion(nn.Module):
                 NUM_HEADS:        注意力头数            (默认 4)
                 DROPOUT:          注意力 dropout        (默认 0.1)
                 USE_WORD_BRANCH:  是否启用 Word 分支    (默认 True)
+                DOWN_STRIDE:      BEV attention 前下采样倍数(默认 4)
+                USE_TOPK_SPARSE:  是否启用 Top-K 前景稀疏 (默认 False)
+                TOPK:             Top-K 个数(默认 256)
+                FG_LOSS_WEIGHT:   前景辅助 loss 的权重   (默认 1.0)
+                FG_POS_WEIGHT:    正样本 BCE 权重       (默认 5.0，前景像素稀疏)
         """
         super().__init__()
         self.model_cfg = model_cfg
@@ -88,6 +102,12 @@ class MMFusion(nn.Module):
         # BEV 下采样步长: 在做 cross-attn 前把 (H,W) 下采样到 (H/s, W/s)
         # 减少 Q 序列长度以避免 OOM
         self.down_stride = model_cfg.get('DOWN_STRIDE', 4)
+
+        # === 方案三:Top-K 前景稀疏融合 ===
+        self.use_topk_sparse = model_cfg.get('USE_TOPK_SPARSE', False)
+        self.topk = int(model_cfg.get('TOPK', 256))
+        self.fg_loss_weight = float(model_cfg.get('FG_LOSS_WEIGHT', 1.0))
+        self.fg_pos_weight = float(model_cfg.get('FG_POS_WEIGHT', 5.0))
 
         self.input_channels = input_channels
         self.d_model = d_model
@@ -146,7 +166,16 @@ class MMFusion(nn.Module):
         # 输出投影: d_model → input_channels (保持通道数)
         self.out_proj = nn.Linear(d_model, input_channels)
 
-    # ---------- 辅助:汇聚 sentence / word 特征 ----------
+        # === 方案三 前景 head:1x1 Conv 预测每像素前景概率 ===
+        if self.use_topk_sparse:
+            # 输入是投影后的 d_model 特征 (Bxd_modelxHsxWs)
+            self.fg_head = nn.Sequential(
+                nn.Conv2d(d_model, d_model // 2, kernel_size=1),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(d_model // 2, 1, kernel_size=1),
+            )
+
+    # ----------辅助:汇聚 sentence / word 特征 ----------
     @staticmethod
     def _prepare_sentence(text_sent, num_orig_gt):
         """
@@ -184,7 +213,7 @@ class MMFusion(nn.Module):
 
         # padding mask
         # 1) N_s 维度上超过 num_orig_gt 的目标全部 mask
-        # 2) 每个目标内 pad token（feature 全 0）mask
+        # 2) 每个目标内pad token（feature 全 0）mask
         if num_orig_gt is None:
             gt_valid = (text_word.abs().sum(-1).sum(-1) > 0)  # (B, N_s)
         else:
@@ -201,6 +230,74 @@ class MMFusion(nn.Module):
             pad_mask[all_pad, 0] = False
 
         return flat, pad_mask
+
+    # ---------- 方案三 辅助: 生成前景 GT mask ----------
+    def _build_fg_target(self, gt_boxes, Hs, Ws, point_cloud_range, num_orig_gt=None):
+        """
+        把 GT boxes 的 BEV 底面投影到低分BEV grid (Hs, Ws)，生成前景 mask。
+        用椭圆近似(dx/2, dy/2)对底面 footprint 做栅格化，忽略朝向以简化。
+        Args:
+            gt_boxes: (B, M, 8+) x,y,z,dx,dy,dz,rz,cls (最后一列 cls>0 为有效)
+            Hs, Ws:   低分 BEV size
+            point_cloud_range: 长度 6 tensor/list: xmin,ymin,zmin,xmax,ymax,zmax
+        Returns:
+            fg_target: (B, Hs, Ws) float, 0/1
+        """
+        B = gt_boxes.shape[0]
+        device = gt_boxes.device
+        xmin, ymin = float(point_cloud_range[0]), float(point_cloud_range[1])
+        xmax, ymax = float(point_cloud_range[3]), float(point_cloud_range[4])
+        cell_x = (xmax - xmin) / Ws  # 每个 grid cell 沿 x 方向的物理长度
+        cell_y = (ymax - ymin) / Hs
+
+        # 预生成 grid 中心坐标 (Hs, Ws)
+        # BEV 坐标: x 对应 W方向, y 对应 H 方向
+        # x 从 xmin 到 xmax 均分,像素中心
+        xs = xmin + (torch.arange(Ws, device=device, dtype=torch.float32) + 0.5) * cell_x
+        ys = ymin + (torch.arange(Hs, device=device, dtype=torch.float32) + 0.5) * cell_y
+        # grid_x: (Hs, Ws), grid_y: (Hs, Ws)
+        #旧版 torch.meshgrid 无 indexing 参数,默认就是 'ij'
+        grid_y, grid_x = torch.meshgrid(ys, xs)
+
+        fg_target = torch.zeros(B, Hs, Ws, dtype=torch.float32, device=device)
+
+        for b in range(B):
+            # 过滤有效 GT: 最后一列 cls > 0
+            cls_col = gt_boxes[b, :, -1]
+            valid_mask = cls_col > 0
+            # 若指定 num_orig_gt，只用原始 GT（避免 gt_sampling 里 padding 影响；但 padding 通常 cls=0 已经被过滤）
+            if num_orig_gt is not None:
+                n_orig = int(num_orig_gt[b].item())
+                idx_range = torch.arange(gt_boxes.shape[1], device=device)
+                valid_mask = valid_mask & (idx_range < max(n_orig, 0))
+            if not valid_mask.any():
+                continue
+            gts = gt_boxes[b, valid_mask]  # (P, 8+)
+            cx, cy = gts[:, 0], gts[:, 1]
+            dx, dy = gts[:, 3], gts[:, 4]
+            # 半轴: 稍微膨胀 1.1 倍以容忍量化误差,同时避免小目标覆盖不到任何 cell
+            rx = torch.clamp(dx / 2.0 * 1.1, min=cell_x * 0.6)
+            ry = torch.clamp(dy / 2.0 * 1.1, min=cell_y * 0.6)
+
+            # 对每个 GT 用椭圆栅格化,把落在椭圆内的 cell 标为 1
+            # 为高效:逐 GT bbox 计算候选 cell 范围
+            for p in range(gts.shape[0]):
+                cxp, cyp = float(cx[p]), float(cy[p])
+                rxp, ryp = float(rx[p]), float(ry[p])
+                # 候选 x/y cell 索引范围
+                x_lo = int(max(0, (cxp - rxp - xmin) / cell_x))
+                x_hi = int(min(Ws - 1, (cxp + rxp - xmin) / cell_x))
+                y_lo = int(max(0, (cyp - ryp - ymin) / cell_y))
+                y_hi = int(min(Hs - 1, (cyp + ryp - ymin) / cell_y))
+                if x_hi < x_lo or y_hi < y_lo:
+                    continue
+                sub_x = grid_x[y_lo:y_hi + 1, x_lo:x_hi + 1]
+                sub_y = grid_y[y_lo:y_hi + 1, x_lo:x_hi + 1]
+                inside = ((sub_x - cxp) / rxp) ** 2 + ((sub_y - cyp) / ryp) ** 2 <= 1.0
+                if inside.any():
+                    fg_target[b, y_lo:y_hi + 1, x_lo:x_hi + 1][inside] = 1.0
+
+        return fg_target
 
     def forward(self, batch_dict):
         """
@@ -254,20 +351,61 @@ class MMFusion(nn.Module):
         _, _, Hs, Ws = bev_lr.shape
         L_bev = Hs * Ws
         lidar_seq = bev_lr.flatten(2).transpose(1, 2)  # (B, Hs*Ws, C)
-        lidar_seq = self.lidar_proj(lidar_seq)
+        lidar_seq = self.lidar_proj(lidar_seq)  # (B, Hs*Ws, d_model)
+
+        # =============== 方案三: 选择 Top-K 前景位置作为 Query ===============
+        # topk_idx: (B, K) long, 若不启用则为None
+        topk_idx = None
+        if self.use_topk_sparse:
+            # 用当前投影后的 d_model 特征预测前景 logits
+            feat_lr = lidar_seq.transpose(1, 2).reshape(B, self.d_model, Hs, Ws)
+            fg_logits = self.fg_head(feat_lr).squeeze(1)  # (B, Hs, Ws)
+            fg_flat = fg_logits.flatten(1)  # (B, Hs*Ws)
+
+            # ---- 前景辅助 loss (仅训练) ----
+            if self.training and 'gt_boxes' in batch_dict:
+                pcr = batch_dict.get('point_cloud_range', None)
+                if pcr is None:
+                    # 从 dataset 拿:兜底逻辑—— OpenPCDet 通常把 point_cloud_range 放在 dataset 里
+                    # 允许通过 batch_dict 显式传入,否则跳过 loss (但一般都会有)
+                    pcr = getattr(self, '_point_cloud_range', None)
+                if pcr is not None:
+                    with torch.no_grad():
+                        fg_target = self._build_fg_target(
+                            batch_dict['gt_boxes'], Hs, Ws, pcr, num_orig_gt=num_orig_gt
+                        )  # (B, Hs, Ws)
+                    fg_target_flat = fg_target.flatten(1)  # (B, Hs*Ws)
+                    pos_w = torch.tensor(self.fg_pos_weight, device=bev.device, dtype=bev.dtype)
+                    fg_loss = F.binary_cross_entropy_with_logits(
+                        fg_flat, fg_target_flat, pos_weight=pos_w
+                    )
+                    batch_dict['topk_fg_loss'] = fg_loss * self.fg_loss_weight
+
+            # ---- 选 Top-K ----
+            # 保证 K 不超过总位置数
+            k = min(self.topk, L_bev)
+            # 用 detach 避免让 top-k 选择本身的梯度污染融合分支——梯度只从 attn 输出流回 Q
+            fg_score = fg_flat.detach()
+            topk_idx = fg_score.topk(k, dim=1).indices  # (B, K)
+
+            # gather 出 Top-K Query
+            idx_expand = topk_idx.unsqueeze(-1).expand(-1, -1, self.d_model)
+            q_seq = torch.gather(lidar_seq, dim=1, index=idx_expand)  # (B, K, d_model)
+        else:
+            q_seq = lidar_seq# 全部 (B, Hs*Ws, d_model)
 
         # -------- 1. Sentence Cross-Attn --------
         sent_feat, sent_pad_mask = self._prepare_sentence(text_sent, num_orig_gt)
         sent_kv = self.sent_proj(sent_feat)  # (B, N_s, d_model)
         sent_out, _ = _mha(
             self.sent_cross_attn,
-            query=lidar_seq, key=sent_kv, value=sent_kv, key_padding_mask=sent_pad_mask
+            query=q_seq, key=sent_kv, value=sent_kv, key_padding_mask=sent_pad_mask
         )
-        lidar_seq = self.sent_norm(lidar_seq + sent_out)
+        q_seq = self.sent_norm(q_seq + sent_out)
 
-        # -------- 2. LiDAR FFN 增强（替代 self-attn，避免 O(HW^2) OOM） --------
-        self_out = self.self_ffn(lidar_seq)
-        lidar_seq = self.self_norm(lidar_seq + self_out)
+        # -------- 2. LiDAR FFN 增强（替代self-attn，避免 O(HW^2) OOM） --------
+        self_out = self.self_ffn(q_seq)
+        q_seq = self.self_norm(q_seq + self_out)
 
         # -------- 3~5. Word 分支 --------
         if self.use_word and text_word is not None:
@@ -275,7 +413,6 @@ class MMFusion(nn.Module):
             expect_dim = self.word_proj.in_features
             if word_flat.shape[-1] != expect_dim:
                 # 数据实际维度与配置不符，跳过 word 分支（例如 pkl 用了不同 BERT）
-                # 也可选择训练前更正 WORD_DIM
                 pass
             else:
                 word_kv = self.word_proj(word_flat)                # (B, N_s*L, d_model)
@@ -285,18 +422,39 @@ class MMFusion(nn.Module):
 
                 word_out, _ = _mha(
                     self.word_cross_attn,
-                    query=lidar_seq, key=word_kv, value=word_kv, key_padding_mask=word_pad_mask
+                    query=q_seq, key=word_kv, value=word_kv, key_padding_mask=word_pad_mask
                 )
                 word_out = self.word_norm(word_out)
 
-                fuse_gate = self.fuse_gate(torch.cat([lidar_seq, word_out], dim=-1))  # (B, HW, d)
-                fused = lidar_seq * fuse_gate + word_out * (1 - fuse_gate)
+                fuse_gate = self.fuse_gate(torch.cat([q_seq, word_out], dim=-1))  # (B, K/HW, d)
+                fused = q_seq * fuse_gate + word_out * (1 - fuse_gate)
                 fused = self.fuse_norm(fused + self.fuse_ffn(fused))
-                lidar_seq = fused
+                q_seq = fused
 
-        # 输出投影回原通道
-        out = self.out_proj(lidar_seq)                         # (B, Hs*Ws, C)
-        out = out.transpose(1, 2).reshape(B, C, Hs, Ws)        # (B, C, Hs, Ws)
+        # =============== 方案三: scatter 回原位置 ===============
+        if self.use_topk_sparse and topk_idx is not None:
+            # 输出投影
+            q_out = self.out_proj(q_seq)  # (B, K, C)
+            # 只对 Top-K 位置施加增量，其余位置为 0
+            full = bev_lr.new_zeros(B, L_bev, C)
+            idx_expand_c = topk_idx.unsqueeze(-1).expand(-1, -1, C)
+            full.scatter_(dim=1, index=idx_expand_c, src=q_out)
+            out_seq = full  # (B, Hs*Ws, C)
+            # 缓存 sparse fused (K, d_model) 供 alignment loss 使用: 仍存 lidar_seq (全序列, d_model)
+            # 为了与旧接口兼容,把 lidar_seq (K 处已更新, 其余保留原值) 组合回来:
+            fused_full = lidar_seq.clone()
+            fused_full.scatter_(
+                dim=1,
+                index=topk_idx.unsqueeze(-1).expand(-1, -1, self.d_model),
+                src=q_seq,
+            )
+            batch_dict['fused_bev_seq'] = fused_full  # (B, Hs*Ws, d_model)
+        else:
+            out_seq = self.out_proj(q_seq)  # (B, Hs*Ws, C)
+            batch_dict['fused_bev_seq'] = q_seq  # (B, Hs*Ws, d_model)
+
+        # (B, C, Hs, Ws)
+        out = out_seq.transpose(1, 2).reshape(B, C, Hs, Ws)
         # 上采样回原分辨率
         if s > 1:
             out = F.interpolate(out, size=(H + (s - H % s) % s, W + (s - W % s) % s),
@@ -306,7 +464,4 @@ class MMFusion(nn.Module):
 
         # 残差连接（稳定训练）
         batch_dict['spatial_features_2d'] = bev + out
-
-        # 缓存 fused BEV 序列供 alignment loss 使用（可选）
-        batch_dict['fused_bev_seq'] = lidar_seq  # (B, Hs*Ws, d_model)
         return batch_dict

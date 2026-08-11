@@ -34,6 +34,21 @@ class AnchorHeadTemplate(nn.Module):
         self.forward_ret_dict = {}
         self.build_losses(self.model_cfg.LOSS_CONFIG)
 
+        # === 方案一：困难样本加权配置 ===
+        loss_cfg = self.model_cfg.LOSS_CONFIG
+        self.class_reweight = loss_cfg.get('CLASS_REWEIGHT', None)  # list,按 CLASS_NAMES 顺序
+        self.small_object_boost = float(loss_cfg.get('SMALL_OBJECT_BOOST', 1.0))
+        self.small_object_area_thresh = float(loss_cfg.get('SMALL_OBJECT_AREA_THRESH', 2.0))
+        self.neg_weight = float(loss_cfg.get('NEG_WEIGHT', 1.0))
+        if self.class_reweight is not None:
+            assert len(self.class_reweight) == self.num_class, \
+                f"CLASS_REWEIGHT 长度 {len(self.class_reweight)} 与 num_class {self.num_class} 不匹配"
+        self._use_hard_sample_reweight = (
+            self.class_reweight is not None
+            or self.small_object_boost != 1.0
+            or self.neg_weight != 1.0
+        )
+
     @staticmethod
     def generate_anchors(anchor_generator_cfg, grid_size, point_cloud_range, anchor_ndim=7):
         anchor_generator = AnchorGenerator(
@@ -98,6 +113,63 @@ class AnchorHeadTemplate(nn.Module):
         )
         return targets_dict
 
+    def _compute_hard_sample_reweight(self, box_cls_labels):
+        """
+        方案一：为每个 anchor 计算额外的类别/尺度加权系数。
+        Args:
+            box_cls_labels: (B, num_anchors)-1=ignore, 0=neg, >0=cls id
+        Returns:
+            per_anchor_weight: (B, num_anchors) float, 每个 anchor 的加权系数
+                               负样本 / ignored 均为 1.0（cls loss 侧仍受 neg_weight 影响，见调用处）
+        """
+        per_anchor_weight = torch.ones_like(box_cls_labels, dtype=torch.float32)
+        if not self._use_hard_sample_reweight:
+            return per_anchor_weight
+
+        positives = box_cls_labels > 0
+
+        # 1) 类别加权
+        if self.class_reweight is not None:
+            class_w = torch.tensor(
+                self.class_reweight, dtype=torch.float32, device=box_cls_labels.device
+            )
+            # box_cls_labels 里正样本值为 1..num_class；索引减 1
+            pos_labels = box_cls_labels.clamp(min=0).long()  # 让 -1/0 也能安全 index，随后用positives 掩码覆盖
+            w_from_class = class_w[(pos_labels - 1).clamp(min=0)]
+            per_anchor_weight = torch.where(positives, w_from_class, per_anchor_weight)
+
+        # 2) 小目标尺度加权（按 GT 底面积 w*l）
+        if self.small_object_boost != 1.0 and 'gt_ids' in self.forward_ret_dict \
+                and 'gt_boxes' in self.forward_ret_dict:
+            gt_ids = self.forward_ret_dict['gt_ids']  # (B, num_anchors) int, -1 表示未匹配
+            gt_boxes = self.forward_ret_dict['gt_boxes']  # (B, M, 8)  x,y,z,dx,dy,dz,r,cls
+
+            B = gt_boxes.shape[0]
+            small_mask = torch.zeros_like(box_cls_labels, dtype=torch.bool)
+            for b in range(B):
+                pos_b = positives[b]
+                if not pos_b.any():
+                    continue
+                ids_b = gt_ids[b][pos_b].long()  # (P,)
+                # 越界保护
+                valid = (ids_b >= 0) & (ids_b < gt_boxes.shape[1])
+                if not valid.any():
+                    continue
+                pos_indices = pos_b.nonzero(as_tuple=False).view(-1)[valid]
+                ids_b_valid = ids_b[valid]
+                # dx, dy = idx 3,4
+                wl = gt_boxes[b, ids_b_valid, 3] * gt_boxes[b, ids_b_valid, 4]
+                small_b = wl < self.small_object_area_thresh
+                if small_b.any():
+                    small_mask[b, pos_indices[small_b]] = True
+            per_anchor_weight = torch.where(
+                small_mask,
+                per_anchor_weight * self.small_object_boost,
+                per_anchor_weight,
+            )
+
+        return per_anchor_weight
+
     def get_cls_layer_loss(self):
         cls_preds = self.forward_ret_dict['cls_preds']
         box_cls_labels = self.forward_ret_dict['box_cls_labels']
@@ -105,12 +177,24 @@ class AnchorHeadTemplate(nn.Module):
         cared = box_cls_labels >= 0  # [N, num_anchors]
         positives = box_cls_labels > 0
         negatives = box_cls_labels == 0
-        negative_cls_weights = negatives * 1.0
-        cls_weights = (negative_cls_weights + 1.0 * positives).float()
+        negative_cls_weights = negatives *1.0
+        cls_weights = (negative_cls_weights +1.0 * positives).float()
         reg_weights = positives.float()
         if self.num_class == 1:
             # class agnostic
             box_cls_labels[positives] = 1
+
+        # === 方案一：困难样本加权 ===
+        if self._use_hard_sample_reweight:
+            per_anchor_w = self._compute_hard_sample_reweight(box_cls_labels)# (B, N)
+            # 负样本单独乘 neg_weight
+            neg_scale = torch.where(
+                negatives,
+                torch.full_like(per_anchor_w, self.neg_weight),
+                torch.ones_like(per_anchor_w),
+            )
+            cls_weights = cls_weights * per_anchor_w * neg_scale
+            reg_weights = reg_weights * per_anchor_w  # 只影响正样本
 
         pos_normalizer = positives.sum(1, keepdim=True).float()
         reg_weights /= torch.clamp(pos_normalizer, min=1.0)
@@ -132,6 +216,8 @@ class AnchorHeadTemplate(nn.Module):
         tb_dict = {
             'rpn_loss_cls': cls_loss.item()
         }
+        # 把 reg_weights 存起来，供 reg loss 复用（保持归一化一致）
+        self.forward_ret_dict['_reweighted_reg_weights'] = reg_weights
         return cls_loss, tb_dict
 
     @staticmethod
@@ -167,9 +253,13 @@ class AnchorHeadTemplate(nn.Module):
         batch_size = int(box_preds.shape[0])
 
         positives = box_cls_labels > 0
-        reg_weights = positives.float()
-        pos_normalizer = positives.sum(1, keepdim=True).float()
-        reg_weights /= torch.clamp(pos_normalizer, min=1.0)
+        # === 方案一：优先复用 cls loss 里已计算好的加权 reg_weights ===
+        if '_reweighted_reg_weights' in self.forward_ret_dict:
+            reg_weights = self.forward_ret_dict['_reweighted_reg_weights']
+        else:
+            reg_weights = positives.float()
+            pos_normalizer = positives.sum(1, keepdim=True).float()
+            reg_weights /= torch.clamp(pos_normalizer, min=1.0)
 
         if isinstance(self.anchors, list):
             if self.use_multihead:

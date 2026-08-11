@@ -40,6 +40,12 @@ class PointPillar(Detector3DTemplate):
 
         loss = loss_rpn
 
+        # ------方案三: Top-K 前景稀疏融合的前景辅助 loss ------
+        if 'topk_fg_loss' in batch_dict:
+            fg_loss = batch_dict['topk_fg_loss']
+            loss = loss + fg_loss
+            tb_dict['loss_fg'] = fg_loss.item()
+
         # ------ Target-level alignment loss ------
         text_loss_weight = self.model_cfg.get('TEXT_LOSS_WEIGHT', 0.0)
         if text_loss_weight > 0 and 'text_sentence_features' in batch_dict:
