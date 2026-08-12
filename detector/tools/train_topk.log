@@ -150412,3 +150412,5 @@ Traceback (most recent call last):
   File "/home/study/anaconda/anaconda3/envs/pointpaint/lib/python3.7/site-packages/torch/distributed/launch.py", line 256, in main
     cmd=cmd)
 subprocess.CalledProcessError: Command '['/home/study/anaconda/anaconda3/envs/pointpaint/bin/python', '-u', 'train_test.py', '--local_rank=1', '--launcher', 'pytorch', '--cfg_file', 'cfgs/kitti_models/pointpillar_painted_topk.yaml', '--sync_bn', '--batch_size', '2', '--tcp_port', '29504']' returned non-zero exit status 1.
+/home/study/anaconda/anaconda3/envs/pointpaint/lib/python3.7/multiprocessing/semaphore_tracker.py:144: UserWarning: semaphore_tracker: There appear to be 1 leaked semaphores to clean up at shutdown
+  len(cache))
