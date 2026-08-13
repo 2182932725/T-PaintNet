@@ -88,7 +88,12 @@ class MMFusion(nn.Module):
                 USE_TOPK_SPARSE:  是否启用 Top-K 前景稀疏 (默认 False)
                 TOPK:             Top-K 个数(默认 256)
                 FG_LOSS_WEIGHT:   前景辅助 loss 的权重   (默认 1.0)
-                FG_POS_WEIGHT:    正样本 BCE 权重       (默认 5.0，前景像素稀疏)
+                FG_POS_WEIGHT:    正样本 BCE 权重(标量,对所有类别一致) (默认 5.0，前景像素稀疏)
+                FG_CLASS_POS_WEIGHT: 按类别的正样本 BCE 权重列表,顺序与全局 CLASS_NAMES
+                                  一致(如 [Car, Pedestrian, Cyclist])。若设置则覆盖
+                                  FG_POS_WEIGHT，对每个前景 cell 按其所属 GT 类别加权，
+                                  解决 Car 数量远超 Ped/Cyc 导致 fg_head 排序被 Car 主导、
+                                  Ped/Cyc 挤不进 Top-K 的问题(默认 None,不启用)。
         """
         super().__init__()
         self.model_cfg = model_cfg
@@ -108,6 +113,12 @@ class MMFusion(nn.Module):
         self.topk = int(model_cfg.get('TOPK', 256))
         self.fg_loss_weight = float(model_cfg.get('FG_LOSS_WEIGHT', 1.0))
         self.fg_pos_weight = float(model_cfg.get('FG_POS_WEIGHT', 5.0))
+        # 按类别的正样本权重(如 [1.0, 15.0, 25.0] 对应 Car/Ped/Cyc),None 表示不启用,
+        # 退回标量 fg_pos_weight(旧行为,保持向后兼容)
+        fg_class_pos_weight = model_cfg.get('FG_CLASS_POS_WEIGHT', None)
+        self.fg_class_pos_weight = (
+            [float(x) for x in fg_class_pos_weight] if fg_class_pos_weight is not None else None
+        )
 
         self.input_channels = input_channels
         self.d_model = d_model
@@ -232,16 +243,22 @@ class MMFusion(nn.Module):
         return flat, pad_mask
 
     # ---------- 方案三 辅助: 生成前景 GT mask ----------
-    def _build_fg_target(self, gt_boxes, Hs, Ws, point_cloud_range, num_orig_gt=None):
+    def _build_fg_target(self, gt_boxes, Hs, Ws, point_cloud_range, num_orig_gt=None,
+                          class_pos_weight=None):
         """
         把 GT boxes 的 BEV 底面投影到低分BEV grid (Hs, Ws)，生成前景 mask。
         用椭圆近似(dx/2, dy/2)对底面 footprint 做栅格化，忽略朝向以简化。
         Args:
-            gt_boxes: (B, M, 8+) x,y,z,dx,dy,dz,rz,cls (最后一列 cls>0 为有效)
+            gt_boxes: (B, M, 8+) x,y,z,dx,dy,dz,rz,cls (最后一列 cls>0 为有效,cls 为
+                      1-based 索引,与全局 CLASS_NAMES 顺序对应)
             Hs, Ws:   低分 BEV size
             point_cloud_range: 长度 6 tensor/list: xmin,ymin,zmin,xmax,ymax,zmax
+            class_pos_weight: 可选, list[float], 按 CLASS_NAMES 顺序的每类正样本权重。
+                      若提供, 会额外生成 fg_weight (每个前景 cell 按其所属 GT 类别
+                      赋权; 同一 cell 被多个类别覆盖时取权重较大者)。
         Returns:
             fg_target: (B, Hs, Ws) float, 0/1
+            fg_weight: (B, Hs, Ws) float, 默认全 1；若 class_pos_weight 为 None 则为 None
         """
         B = gt_boxes.shape[0]
         device = gt_boxes.device
@@ -260,6 +277,8 @@ class MMFusion(nn.Module):
         grid_y, grid_x = torch.meshgrid(ys, xs)
 
         fg_target = torch.zeros(B, Hs, Ws, dtype=torch.float32, device=device)
+        fg_weight = torch.ones(B, Hs, Ws, dtype=torch.float32, device=device) \
+            if class_pos_weight is not None else None
 
         for b in range(B):
             # 过滤有效 GT: 最后一列 cls > 0
@@ -275,6 +294,7 @@ class MMFusion(nn.Module):
             gts = gt_boxes[b, valid_mask]  # (P, 8+)
             cx, cy = gts[:, 0], gts[:, 1]
             dx, dy = gts[:, 3], gts[:, 4]
+            cls_ids = gts[:, -1]
             # 半轴: 稍微膨胀 1.1 倍以容忍量化误差,同时避免小目标覆盖不到任何 cell
             rx = torch.clamp(dx / 2.0 * 1.1, min=cell_x * 0.6)
             ry = torch.clamp(dy / 2.0 * 1.1, min=cell_y * 0.6)
@@ -296,8 +316,15 @@ class MMFusion(nn.Module):
                 inside = ((sub_x - cxp) / rxp) ** 2 + ((sub_y - cyp) / ryp) ** 2 <= 1.0
                 if inside.any():
                     fg_target[b, y_lo:y_hi + 1, x_lo:x_hi + 1][inside] = 1.0
+                    if fg_weight is not None:
+                        cid = int(cls_ids[p].item())
+                        w_val = class_pos_weight[cid - 1] if 1 <= cid <= len(class_pos_weight) else 1.0
+                        sub_w = fg_weight[b, y_lo:y_hi + 1, x_lo:x_hi + 1]
+                        sub_w[inside] = torch.maximum(
+                            sub_w[inside], torch.full_like(sub_w[inside], w_val)
+                        )
 
-        return fg_target
+        return fg_target, fg_weight
 
     def forward(self, batch_dict):
         """
@@ -371,11 +398,16 @@ class MMFusion(nn.Module):
                     pcr = getattr(self, '_point_cloud_range', None)
                 if pcr is not None:
                     with torch.no_grad():
-                        fg_target = self._build_fg_target(
-                            batch_dict['gt_boxes'], Hs, Ws, pcr, num_orig_gt=num_orig_gt
-                        )  # (B, Hs, Ws)
+                        fg_target, fg_weight_map = self._build_fg_target(
+                            batch_dict['gt_boxes'], Hs, Ws, pcr, num_orig_gt=num_orig_gt,
+                            class_pos_weight=self.fg_class_pos_weight
+                        )  # (B, Hs, Ws), (B, Hs, Ws) or None
                     fg_target_flat = fg_target.flatten(1)  # (B, Hs*Ws)
-                    pos_w = torch.tensor(self.fg_pos_weight, device=bev.device, dtype=bev.dtype)
+                    if fg_weight_map is not None:
+                        # 按类别的逐 cell 正样本权重(只对 y=1 的 cell 生效)
+                        pos_w = fg_weight_map.flatten(1).to(dtype=bev.dtype)  # (B, Hs*Ws)
+                    else:
+                        pos_w = torch.tensor(self.fg_pos_weight, device=bev.device, dtype=bev.dtype)
                     fg_loss = F.binary_cross_entropy_with_logits(
                         fg_flat, fg_target_flat, pos_weight=pos_w
                     )

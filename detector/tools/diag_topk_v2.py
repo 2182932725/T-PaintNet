@@ -90,7 +90,7 @@ with torch.no_grad():
                     continue
                 fg_mask = fusion._build_fg_target(
                     mask_boxes[None], Hs, Ws, pcr
-                )[0].flatten()  # (Hs*Ws,)
+                )[0][0].flatten()  # _build_fg_target 现在返回 (fg_target, fg_weight); 取 fg_target 的 batch0
                 gt_cell_idx = torch.nonzero(fg_mask > 0, as_tuple=False).flatten()
                 stats[cname]['gt_cells'] += gt_cell_idx.numel()
                 hit = sum(1 for idx in gt_cell_idx.tolist() if idx in tk)
