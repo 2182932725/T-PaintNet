@@ -54,6 +54,12 @@ class PointPillar(Detector3DTemplate):
                 loss = loss + text_loss_weight * text_loss
                 tb_dict['loss_text'] = text_loss.item()
 
+        # ------ v5(B+C): 文本辅助分类 loss (由 mm_fusion 计算并写入 batch_dict) ------
+        if 'text_cls_loss' in batch_dict:
+            text_cls_loss = batch_dict['text_cls_loss']
+            loss = loss + text_cls_loss
+            tb_dict['loss_text_cls'] = text_cls_loss.item()
+
         tb_dict['loss_total'] = loss.item()
         return loss, tb_dict, disp_dict
 
@@ -93,6 +99,17 @@ class PointPillar(Detector3DTemplate):
 
         gt_ids = forward_ret['gt_ids']                          # (B, num_anchors)
         cls_labels = forward_ret['box_cls_labels']              # (B, num_anchors)
+
+        # v5 方向B: 按类别加权 alignment loss (Car/Ped/Cyc)
+        # 从 model_cfg 读取, 默认 [1,1,1] 保持向后兼容
+        cls_weight_cfg = self.model_cfg.get('TEXT_LOSS_CLASS_WEIGHT', None)
+        if cls_weight_cfg is not None:
+            cls_weight_list = [float(x) for x in cls_weight_cfg]
+        else:
+            cls_weight_list = None
+
+        # 从 gt_boxes 读取每个 GT 的类别 (1-based: 1=Car, 2=Ped, 3=Cyc)
+        gt_boxes = batch_dict.get('gt_boxes', None)  # (B, N_gt, 8+): x,y,z,dx,dy,dz,rz,cls
 
         B, C, H, W = spatial_feats.shape
         num_anchors = gt_ids.shape[1]
@@ -145,7 +162,14 @@ class PointPillar(Detector3DTemplate):
                     sent_n = sent_n[..., :d]
                     anc_n = F.normalize(anc_n, dim=-1)
                     sent_n = F.normalize(sent_n, dim=-1)
-                pos_losses.append(1.0 - (anc_n * sent_n).sum())
+
+                # v5 方向B: 按类别加权
+                w = 1.0
+                if cls_weight_list is not None and gt_boxes is not None:
+                    cid = int(gt_boxes[b, g, -1].item())  # 1-based
+                    if 1 <= cid <= len(cls_weight_list):
+                        w = cls_weight_list[cid - 1]
+                pos_losses.append(w * (1.0 - (anc_n * sent_n).sum()))
 
         if len(pos_losses) == 0:
             return spatial_feats.new_zeros(())

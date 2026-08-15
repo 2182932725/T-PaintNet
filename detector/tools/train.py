@@ -141,7 +141,12 @@ def main():
 
     model.train()  # before wrap to DistributedDataParallel to support fixed some parameters
     if dist_train:
-        model = nn.parallel.DistributedDataParallel(model, device_ids=[cfg.LOCAL_RANK % torch.cuda.device_count()])
+        # find_unused_parameters=True: 允许 forward 中某些子模块因条件分支未参与 loss
+        # (如 mm_fusion 里的 text_cls_head 在无前景 cell 帧上不出现在 loss 图中)
+        model = nn.parallel.DistributedDataParallel(
+            model, device_ids=[cfg.LOCAL_RANK % torch.cuda.device_count()],
+            find_unused_parameters=True,
+        )
     logger.info(model)
 
     lr_scheduler, lr_warmup_scheduler = build_scheduler(

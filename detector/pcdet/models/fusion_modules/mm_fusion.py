@@ -186,6 +186,27 @@ class MMFusion(nn.Module):
                 nn.Conv2d(d_model // 2, 1, kernel_size=1),
             )
 
+        # === v5 方向C: 文本辅助分类头 ===
+        # 在融合后的 fused_bev_seq (d_model) 上加一个小分类头, 用 GT 类别监督,
+        # 强制融合特征包含"类别可分性",对小样本类特别有效
+        # 输入配置: TEXT_CLS_LOSS_WEIGHT (默认 0, 不启用), TEXT_CLS_NUM_CLASS (默认 3)
+        self.text_cls_loss_weight = float(model_cfg.get('TEXT_CLS_LOSS_WEIGHT', 0.0))
+        self.text_cls_num_class = int(model_cfg.get('TEXT_CLS_NUM_CLASS', 3))
+        # 类别加权 (对应 Car/Ped/Cyc), 默认全 1
+        text_cls_cw = model_cfg.get('TEXT_CLS_CLASS_WEIGHT', None)
+        self.text_cls_class_weight = (
+            [float(x) for x in text_cls_cw] if text_cls_cw is not None else None
+        )
+        if self.text_cls_loss_weight > 0:
+            self.text_cls_head = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.ReLU(inplace=True),
+                nn.Dropout(dropout),
+                nn.Linear(d_model // 2, self.text_cls_num_class),
+            )
+        else:
+            self.text_cls_head = None
+
     # ----------辅助:汇聚 sentence / word 特征 ----------
     @staticmethod
     def _prepare_sentence(text_sent, num_orig_gt):
@@ -325,6 +346,70 @@ class MMFusion(nn.Module):
                         )
 
         return fg_target, fg_weight
+
+    # ---------- v5 方向C 辅助: 生成 per-cell 类别标签 ----------
+    def _build_cls_target(self, gt_boxes, Hs, Ws, point_cloud_range, num_orig_gt=None):
+        """
+        为每个 BEV cell 生成类别标签 (0=背景, 1=Car, 2=Ped, 3=Cyc)。
+        与 _build_fg_target 类似, 但保存类别 id 而非 0/1;
+        重叠时优先记录 id 更大的类别 (Cyc > Ped > Car), 让少数类不被 Car 覆盖。
+        Args:
+            gt_boxes: (B, M, 8+): x,y,z,dx,dy,dz,rz,cls (cls 1-based)
+            Hs, Ws:   BEV size
+            point_cloud_range: xmin,ymin,zmin,xmax,ymax,zmax
+        Returns:
+            cls_target: (B, Hs, Ws) long, 0=bg
+        """
+        B = gt_boxes.shape[0]
+        device = gt_boxes.device
+        xmin, ymin = float(point_cloud_range[0]), float(point_cloud_range[1])
+        xmax, ymax = float(point_cloud_range[3]), float(point_cloud_range[4])
+        cell_x = (xmax - xmin) / Ws
+        cell_y = (ymax - ymin) / Hs
+
+        xs = xmin + (torch.arange(Ws, device=device, dtype=torch.float32) + 0.5) * cell_x
+        ys = ymin + (torch.arange(Hs, device=device, dtype=torch.float32) + 0.5) * cell_y
+        grid_y, grid_x = torch.meshgrid(ys, xs)
+
+        cls_target = torch.zeros(B, Hs, Ws, dtype=torch.long, device=device)
+
+        for b in range(B):
+            cls_col = gt_boxes[b, :, -1]
+            valid_mask = cls_col > 0
+            if num_orig_gt is not None:
+                n_orig = int(num_orig_gt[b].item())
+                idx_range = torch.arange(gt_boxes.shape[1], device=device)
+                valid_mask = valid_mask & (idx_range < max(n_orig, 0))
+            if not valid_mask.any():
+                continue
+            gts = gt_boxes[b, valid_mask]
+            cx, cy = gts[:, 0], gts[:, 1]
+            dx, dy = gts[:, 3], gts[:, 4]
+            cls_ids = gts[:, -1]
+            rx = torch.clamp(dx / 2.0 * 1.1, min=cell_x * 0.6)
+            ry = torch.clamp(dy / 2.0 * 1.1, min=cell_y * 0.6)
+
+            # 排序: 先渲染 Car (id=1), 再 Ped (2), 再 Cyc (3), 后写入的覆盖先写入的
+            # 这样少数类 (Cyc/Ped) 在重叠时优先保留, 不被 Car 淹没
+            order = torch.argsort(cls_ids)
+            for p_ord in order.tolist():
+                cxp, cyp = float(cx[p_ord]), float(cy[p_ord])
+                rxp, ryp = float(rx[p_ord]), float(ry[p_ord])
+                cid = int(cls_ids[p_ord].item())
+                x_lo = int(max(0, (cxp - rxp - xmin) / cell_x))
+                x_hi = int(min(Ws - 1, (cxp + rxp - xmin) / cell_x))
+                y_lo = int(max(0, (cyp - ryp - ymin) / cell_y))
+                y_hi = int(min(Hs - 1, (cyp + ryp - ymin) / cell_y))
+                if x_hi < x_lo or y_hi < y_lo:
+                    continue
+                sub_x = grid_x[y_lo:y_hi + 1, x_lo:x_hi + 1]
+                sub_y = grid_y[y_lo:y_hi + 1, x_lo:x_hi + 1]
+                inside = ((sub_x - cxp) / rxp) ** 2 + ((sub_y - cyp) / ryp) ** 2 <= 1.0
+                if inside.any():
+                    sub_t = cls_target[b, y_lo:y_hi + 1, x_lo:x_hi + 1]
+                    sub_t[inside] = cid
+
+        return cls_target
 
     def forward(self, batch_dict):
         """
@@ -484,6 +569,38 @@ class MMFusion(nn.Module):
         else:
             out_seq = self.out_proj(q_seq)  # (B, Hs*Ws, C)
             batch_dict['fused_bev_seq'] = q_seq  # (B, Hs*Ws, d_model)
+
+        # === v5 方向C: 文本辅助分类 loss ===
+        # 在 fused_bev_seq (d_model) 上加分类头, 强制融合特征包含"类别可分性"
+        if (self.training and self.text_cls_head is not None
+                and self.text_cls_loss_weight > 0
+                and 'gt_boxes' in batch_dict):
+            fused_seq = batch_dict['fused_bev_seq']  # (B, Hs*Ws, d_model)
+            cls_logits = self.text_cls_head(fused_seq)  # (B, Hs*Ws, num_cls)
+            pcr = batch_dict.get('point_cloud_range', None)
+            if pcr is None:
+                pcr = getattr(self, '_point_cloud_range', None)
+            if pcr is not None:
+                with torch.no_grad():
+                    cls_target = self._build_cls_target(
+                        batch_dict['gt_boxes'], Hs, Ws, pcr, num_orig_gt=num_orig_gt
+                    )  # (B, Hs, Ws) long, 0=bg
+                cls_target_flat = cls_target.flatten(1)  # (B, Hs*Ws)
+                # 只在前景 cell 计算 loss (0=背景跳过)
+                fg_mask = cls_target_flat > 0
+                if fg_mask.any():
+                    logits_fg = cls_logits[fg_mask]  # (N_fg, num_cls)
+                    # target 是 1-based (1/2/3), 转成 0-based (0/1/2) 供 CE 使用
+                    target_fg = cls_target_flat[fg_mask] - 1  # (N_fg,)
+                    if self.text_cls_class_weight is not None:
+                        weight_t = torch.tensor(
+                            self.text_cls_class_weight, device=fused_seq.device,
+                            dtype=fused_seq.dtype
+                        )
+                        cls_loss = F.cross_entropy(logits_fg, target_fg, weight=weight_t)
+                    else:
+                        cls_loss = F.cross_entropy(logits_fg, target_fg)
+                    batch_dict['text_cls_loss'] = cls_loss * self.text_cls_loss_weight
 
         # (B, C, Hs, Ws)
         out = out_seq.transpose(1, 2).reshape(B, C, Hs, Ws)
