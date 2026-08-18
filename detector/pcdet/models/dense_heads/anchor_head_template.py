@@ -86,10 +86,29 @@ class AnchorHeadTemplate(nn.Module):
         return target_assigner
 
     def build_losses(self, losses_cfg):
-        self.add_module(
-            'cls_loss_func',
-            loss_utils.SigmoidFocalClassificationLoss(alpha=0.25, gamma=2.0)
-        )
+        # v7 方向: Class-adaptive Focal Loss 支持
+        # 如果 config 里 FOCAL_ALPHA 是 list, 用 ClassAdaptiveSigmoidFocalLoss (per-class alpha/gamma)
+        # 否则回退到原 SigmoidFocalClassificationLoss (标量 alpha)
+        focal_alpha = losses_cfg.get('FOCAL_ALPHA', 0.25)
+        focal_gamma = losses_cfg.get('FOCAL_GAMMA', 2.0)
+        if isinstance(focal_alpha, (list, tuple)):
+            gamma_list = focal_gamma if isinstance(focal_gamma, (list, tuple)) else None
+            gamma_default = focal_gamma if isinstance(focal_gamma, (int, float)) else 2.0
+            self.add_module(
+                'cls_loss_func',
+                loss_utils.ClassAdaptiveSigmoidFocalLoss(
+                    alpha_list=list(focal_alpha),
+                    gamma_list=gamma_list,
+                    gamma_default=float(gamma_default),
+                )
+            )
+        else:
+            self.add_module(
+                'cls_loss_func',
+                loss_utils.SigmoidFocalClassificationLoss(
+                    alpha=float(focal_alpha), gamma=float(focal_gamma)
+                )
+            )
         reg_loss_name = 'WeightedSmoothL1Loss' if losses_cfg.get('REG_LOSS_TYPE', None) is None \
             else losses_cfg.REG_LOSS_TYPE
         self.add_module(

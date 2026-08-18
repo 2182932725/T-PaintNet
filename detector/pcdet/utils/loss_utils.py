@@ -72,6 +72,81 @@ class SigmoidFocalClassificationLoss(nn.Module):
         return loss * weights
 
 
+class ClassAdaptiveSigmoidFocalLoss(nn.Module):
+    """
+    v7 方向 (Class-adaptive Focal Loss):
+        与 SigmoidFocalClassificationLoss 相同, 但 alpha 支持 per-class,
+        gamma 也可 per-class (可选)。
+
+        直觉:
+            - Car 样本多, 使用较低 alpha (如 0.25) 避免正样本过度激活
+            - Ped/Cyc 样本少, 使用较高 alpha (如 0.5) 让正样本相对负样本更被强调
+            - gamma 越大, "已经分类正确的样本"loss 越接近 0, 剩下的梯度都集中在难例
+              (Ped/Cyc 可用较大 gamma=2.5 或 3, 强化对难例的挖掘)
+    """
+    def __init__(self, alpha_list, gamma_list=None, gamma_default: float = 2.0):
+        """
+        Args:
+            alpha_list: List[float] 长度 = num_class, per-class alpha
+            gamma_list: Optional[List[float]] 长度 = num_class, per-class gamma
+                        None 时所有类共享 gamma_default
+            gamma_default: 当 gamma_list=None 时的统一 gamma
+        """
+        super(ClassAdaptiveSigmoidFocalLoss, self).__init__()
+        assert isinstance(alpha_list, (list, tuple)), \
+            f"alpha_list must be list, got {type(alpha_list)}"
+        # 存为 buffer, 保证 .to(device) 时同步
+        alpha_tensor = torch.tensor(alpha_list, dtype=torch.float32)
+        self.register_buffer('alpha_per_class', alpha_tensor)  # (C,)
+        if gamma_list is not None:
+            assert len(gamma_list) == len(alpha_list), \
+                "gamma_list length must match alpha_list"
+            gamma_tensor = torch.tensor(gamma_list, dtype=torch.float32)
+        else:
+            gamma_tensor = torch.full((len(alpha_list),), float(gamma_default),
+                                      dtype=torch.float32)
+        self.register_buffer('gamma_per_class', gamma_tensor)  # (C,)
+
+    @staticmethod
+    def sigmoid_cross_entropy_with_logits(input: torch.Tensor, target: torch.Tensor):
+        loss = torch.clamp(input, min=0) - input * target + \
+               torch.log1p(torch.exp(-torch.abs(input)))
+        return loss
+
+    def forward(self, input: torch.Tensor, target: torch.Tensor, weights: torch.Tensor):
+        """
+        Args:
+            input: (B, N, C) float tensor, 预测 logits
+            target: (B, N, C) float tensor, one-hot 标签
+            weights: (B, N) float tensor, per-anchor 权重
+        Returns:
+            weighted_loss: (B, N, C)
+        """
+        # alpha, gamma broadcast 到 (1, 1, C)
+        C = input.shape[-1]
+        assert C == self.alpha_per_class.shape[0], \
+            f"num_class mismatch: input C={C}, alpha_per_class C={self.alpha_per_class.shape[0]}"
+        alpha_c = self.alpha_per_class.to(input.device).view(1, 1, C)  # (1, 1, C)
+        gamma_c = self.gamma_per_class.to(input.device).view(1, 1, C)  # (1, 1, C)
+
+        pred_sigmoid = torch.sigmoid(input)
+        # per-class alpha: 正样本 alpha_c[c], 负样本 1 - alpha_c[c]
+        alpha_weight = target * alpha_c + (1 - target) * (1 - alpha_c)   # (B,N,C)
+        pt = target * (1.0 - pred_sigmoid) + (1.0 - target) * pred_sigmoid
+        # per-class gamma: pt^gamma_c[c]
+        focal_weight = alpha_weight * torch.pow(pt, gamma_c)             # (B,N,C)
+
+        bce_loss = self.sigmoid_cross_entropy_with_logits(input, target)
+        loss = focal_weight * bce_loss
+
+        if weights.shape.__len__() == 2 or \
+                (weights.shape.__len__() == 1 and target.shape.__len__() == 2):
+            weights = weights.unsqueeze(-1)
+        assert weights.shape.__len__() == loss.shape.__len__()
+
+        return loss * weights
+
+
 class WeightedSmoothL1Loss(nn.Module):
     """
     Code-wise Weighted Smooth L1 Loss modified based on fvcore.nn.smooth_l1_loss
