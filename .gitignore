@@ -11,6 +11,10 @@ detector/output/
 detector/output-*
 detector/logs/
 detector/tools/log_*.txt
+detector/tools/*.log
+detector/tools/watchdog_*.log
+detector/tools/train_v*_run*.log
+detector/tools/smoke_*.log
 *.pth
 *.ckpt
 *.bin
