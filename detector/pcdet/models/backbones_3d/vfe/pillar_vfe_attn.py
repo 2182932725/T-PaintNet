@@ -118,6 +118,46 @@ class SemanticGating(nn.Module):
 
 
 
+class DensityAwareGate(nn.Module):
+    """方向一：点密度感知的特征门控 (自适应体素精神).
+
+    动机：小目标（Pedestrian/Cyclist）在固定 VOXEL_SIZE 下，其 voxel 往往只含 1~5 个点，
+    经过 PFN max-pooling 后特征被大量零填充稀释，容易被大目标淹没。
+    这里根据每个 voxel 的实际点密度，用可学习网络对 pillar 特征做通道级自适应缩放：
+      稀疏 voxel（点少）-> 特征被放大，保留小目标信息；
+      稠密 voxel（点多）-> 保持/轻微抑制，避免大目标过热。
+
+    公式（对每个通道 c）：
+        log_density = log(num_points / max_points_per_voxel + eps)   # [N]
+        scale_c = 1 + tanh(MLP(log_density)_c)                        # [N, C], 范围 (0, 2)
+        feats = feats * scale_c
+
+    config（VFE 下）:
+        DENSITY_AWARE:
+            ENABLED: True
+            MAX_POINTS_PER_VOXEL: 32
+    """
+    def __init__(self, channels, max_points_per_voxel=32):
+        super().__init__()
+        self.max_points = max_points_per_voxel
+        self.fc1 = nn.Linear(1, channels)
+        self.fc2 = nn.Linear(channels, channels)
+        self.act = nn.ReLU()
+        self.tanh = nn.Tanh()
+
+    def forward(self, feats, voxel_num_points):
+        """
+        feats: [N, C]             # pillar 特征 (PFN 输出, 已 squeeze)
+        voxel_num_points: [N]     # 每个 voxel 的实际点数
+        """
+        density = voxel_num_points.float() / self.max_points            # [N], 0~1
+        log_density = torch.log(density + 1e-6).unsqueeze(-1)           # [N, 1]
+        h = self.act(self.fc1(log_density))
+        h = self.fc2(h)                                                 # [N, C]
+        scale = 1.0 + self.tanh(h)                                      # [N, C], 范围 (0, 2)
+        return feats * scale
+
+
 # =========================================
 # 🔹 注意力模块：Voxel ↔ Text 对齐
 # =========================================
@@ -206,6 +246,16 @@ class PillarVFE(VFETemplate):
             dim_text=num_filters[-1],   # 注意：text 已经被投影到 voxel dim
             hidden_dim=128
         )
+
+        # === 方向一：密度感知 VFE 门控 ===
+        density_cfg = model_cfg.get('DENSITY_AWARE', None)
+        self.density_gate = None
+        if density_cfg is not None and density_cfg.get('ENABLED', False):
+            self.density_gate = DensityAwareGate(
+                channels=num_filters[-1],
+                max_points_per_voxel=density_cfg.get('MAX_POINTS_PER_VOXEL', 32)
+            )
+            print(f"[PillarVFE] DensityAwareGate enabled, max_points={density_cfg.get('MAX_POINTS_PER_VOXEL', 32)}")
 
 
     def get_output_feature_dim(self):
@@ -326,6 +376,10 @@ class PillarVFE(VFETemplate):
         for pfn in self.pfn_layers:
             features = pfn(features)
         features = features.squeeze(1)  # [num_voxels, C]
+
+        # === 方向一：密度感知门控（对稀疏小目标 voxel 放大特征） ===
+        if self.density_gate is not None:
+            features = self.density_gate(features, voxel_num_points)
 
         # === 文本特征注意力融合 ===
         if 'text_sentence_features' in batch_dict:

@@ -16,6 +16,7 @@ class AnchorHeadTemplate(nn.Module):
         self.class_names = class_names
         self.predict_boxes_when_training = predict_boxes_when_training
         self.use_multihead = self.model_cfg.get('USE_MULTIHEAD', False)
+        self.grid_size = grid_size  # [nx, ny, nz], 原始 voxel 网格分辨率
 
         anchor_target_cfg = self.model_cfg.TARGET_ASSIGNER_CONFIG
         self.box_coder = getattr(box_coder_utils, anchor_target_cfg.BOX_CODER)(
@@ -120,17 +121,47 @@ class AnchorHeadTemplate(nn.Module):
             loss_utils.WeightedCrossEntropyLoss()
         )
 
-    def assign_targets(self, gt_boxes):
+    def assign_targets(self, gt_boxes, density_map=None):
         """
         Args:
             gt_boxes: (B, M, 8)
+            density_map: (B, ny, nx) float, 每个原始 voxel 网格位置的点数 (可选, 方向二用)
         Returns:
-
         """
+        if density_map is not None and self.target_assigner.density_enabled:
+            # 把 density_map 映射到每个类别 anchor 上, 得到 per-anchor 密度 list
+            anchor_density_list = self._build_anchor_density(density_map)
+        else:
+            anchor_density_list = None
         targets_dict = self.target_assigner.assign_targets(
-            self.anchors, gt_boxes
+            self.anchors, gt_boxes, anchor_density_list=anchor_density_list
         )
         return targets_dict
+
+    def _build_anchor_density(self, density_map):
+        """把 (B, ny, nx) 密度图映射到每个 anchor 的原始 grid 位置, 返回 per-anchor 密度 list.
+
+        Args:
+            density_map: (B, ny, nx) float
+        Returns:
+            list of [num_anchors] per 类别 (展平, 与 assign_targets_single 的 anchors 对齐)
+        """
+        B = density_map.shape[0]
+        pc = self.target_assigner.point_cloud_range
+        voxel_x = (pc[3] - pc[0]) / self.grid_size[0]
+        voxel_y = (pc[4] - pc[1]) / self.grid_size[1]
+        anchor_density_list = []
+        for anchors in self.anchors:
+            # anchors: [Z, Y, X, num_size, num_rot, 7]
+            anchor_x = anchors[..., 0].reshape(-1)   # [num_anchors]
+            anchor_y = anchors[..., 1].reshape(-1)
+            gx = torch.clamp(((anchor_x - pc[0]) / voxel_x).long(), 0, self.grid_size[0] - 1)
+            gy = torch.clamp(((anchor_y - pc[1]) / voxel_y).long(), 0, self.grid_size[1] - 1)
+            # density_map: [B, ny, nx]; gy->y, gx->x
+            density = density_map[:, gy, gx]   # [B, num_anchors]
+            # 展平 anchor 内的 (z,size,rot) 是逐位置的, 同一 (x,y) 位置对 batch 全相同密度
+            anchor_density_list.append(density.reshape(-1))
+        return anchor_density_list
 
     def _compute_hard_sample_reweight(self, box_cls_labels):
         """

@@ -24,6 +24,30 @@ class AxisAlignedTargetAssigner(object):
             self.matched_thresholds[config['class_name']] = config['matched_threshold']
             self.unmatched_thresholds[config['class_name']] = config['unmatched_threshold']
 
+        # === 方向二：点云辅助的 anchor 样本选择 ===
+        # config 示例 (TARGET_ASSIGNER_CONFIG 下):
+        #   DENSITY_AIDED_ASSIGN:
+        #       ENABLED: True
+        #       LOW_IOU_THRESHOLD: 0.30        # 密度辅助时的更低 IoU 阈值
+        #       MIN_POINTS: 3                  # 至少 3 个点才算"有真实目标"
+        #       CLASSES: ['Pedestrian', 'Cyclist']   # 启用密度辅助的类别 (默认全部)
+        #   DENSITY_POINT_RANGE: [0, -39.68, -3, 69.12, 39.68, 1]   # 点云范围, 用于坐标换算
+        #   DENSITY_GRID_SIZE: [432, 496]      # 原始 voxel 网格 [nx, ny]
+        density_cfg = model_cfg.TARGET_ASSIGNER_CONFIG.get('DENSITY_AIDED_ASSIGN', None)
+        self.density_enabled = bool(density_cfg.get('ENABLED', False)) if density_cfg else False
+        self.density_low_iou = float(density_cfg.get('LOW_IOU_THRESHOLD', 0.3)) if density_cfg else 0.3
+        self.density_min_points = int(density_cfg.get('MIN_POINTS', 3)) if density_cfg else 3
+        self.density_classes = list(density_cfg.get('CLASSES', self.anchor_class_names)) if density_cfg else []
+        self.point_cloud_range = list(density_cfg.get('DENSITY_POINT_RANGE', [-75.2, -75.2, -2, 75.2, 75.2, 4])) if density_cfg else None
+        self.grid_size = list(density_cfg.get('DENSITY_GRID_SIZE', None)) if density_cfg else None
+        self.density_aided_positives = 0  # 累计密度辅助挖到的正样本数 (诊断用)
+        if self.density_enabled:
+            assert self.point_cloud_range is not None and self.grid_size is not None, \
+                "DENSITY_AIDED_ASSIGN 需要 DENSITY_POINT_RANGE 和 DENSITY_GRID_SIZE"
+            print(f"[AxisAlignedTargetAssigner] Density-aided assign enabled, "
+                  f"low_iou={self.density_low_iou}, min_points={self.density_min_points}, "
+                  f"classes={self.density_classes}")
+
         self.use_multihead = model_cfg.get('USE_MULTIHEAD', False)
         # self.separate_multihead = model_cfg.get('SEPARATE_MULTIHEAD', False)
         # if self.seperate_multihead:
@@ -33,11 +57,12 @@ class AxisAlignedTargetAssigner(object):
         #         for idx, name in enumerate(rpn_head_cfg['HEAD_CLS_NAME']):
         #             self.gt_remapping[name] = idx + 1
 
-    def assign_targets(self, all_anchors, gt_boxes_with_classes):
+    def assign_targets(self, all_anchors, gt_boxes_with_classes, anchor_density_list=None):
         """
         Args:
             all_anchors: [(N, 7), ...]
             gt_boxes: (B, M, 8)
+            anchor_density_list: [num_anchors_per_class] per 类别 (展平, 可选, 方向二用)
         Returns:
 
         """
@@ -59,7 +84,7 @@ class AxisAlignedTargetAssigner(object):
             cur_gt_classes = gt_classes[k][:cnt + 1].int()
 
             target_list = []
-            for anchor_class_name, anchors in zip(self.anchor_class_names, all_anchors):
+            for anchor_idx, (anchor_class_name, anchors) in enumerate(zip(self.anchor_class_names, all_anchors)):
                 if cur_gt_classes.shape[0] > 1:
                     mask = torch.from_numpy(self.class_names[cur_gt_classes.cpu() - 1] == anchor_class_name)
                 else:
@@ -68,22 +93,25 @@ class AxisAlignedTargetAssigner(object):
 
                 if self.use_multihead:
                     anchors = anchors.permute(3, 4, 0, 1, 2, 5).contiguous().view(-1, anchors.shape[-1])
-                    # if self.seperate_multihead:
-                    #     selected_classes = cur_gt_classes[mask].clone()
-                    #     if len(selected_classes) > 0:
-                    #         new_cls_id = self.gt_remapping[anchor_class_name]
-                    #         selected_classes[:] = new_cls_id
-                    # else:
-                    #     selected_classes = cur_gt_classes[mask]
                     selected_classes = cur_gt_classes[mask]
                 else:
                     feature_map_size = anchors.shape[:3]
+                    num_anchor_per_frame = anchors.numel() // anchors.shape[-1]
                     anchors = anchors.view(-1, anchors.shape[-1])
                     selected_classes = cur_gt_classes[mask]
 
                 # 记录该类别 GT 在原始 gt_boxes 中的全局索引
                 mask_bool = mask.bool() if not isinstance(mask, torch.Tensor) else mask.bool()
                 gt_index_map = torch.nonzero(mask_bool, as_tuple=False).view(-1).to(cur_gt.device)
+
+                # 方向二：取当前 batch 对应的 per-anchor 密度
+                cur_anchor_density = None
+                if anchor_density_list is not None and self.density_enabled:
+                    den = anchor_density_list[anchor_idx]  # [B*num_anchor_per_frame]
+                    cur_anchor_density = den[k * num_anchor_per_frame:(k + 1) * num_anchor_per_frame].to(cur_gt.device)
+
+                # 方向二：该类别是否启用密度辅助
+                use_density = self.density_enabled and (anchor_class_name in self.density_classes)
 
                 single_target = self.assign_targets_single(
                     anchors,
@@ -92,6 +120,8 @@ class AxisAlignedTargetAssigner(object):
                     matched_threshold=self.matched_thresholds[anchor_class_name],
                     unmatched_threshold=self.unmatched_thresholds[anchor_class_name],
                     gt_index_map=gt_index_map,
+                    anchor_density=cur_anchor_density,
+                    use_density=use_density,
                 )
                 target_list.append(single_target)
 
@@ -142,7 +172,7 @@ class AxisAlignedTargetAssigner(object):
         return all_targets_dict
 
     def assign_targets_single(self, anchors, gt_boxes, gt_classes, matched_threshold=0.6, unmatched_threshold=0.45,
-                              gt_index_map=None):
+                              gt_index_map=None, anchor_density=None, use_density=False):
 
         num_anchors = anchors.shape[0]
         num_gt = gt_boxes.shape[0]
@@ -180,6 +210,24 @@ class AxisAlignedTargetAssigner(object):
                 gt_ids[pos_inds] = gt_index_map[gt_inds_over_thresh.long()].int()
             else:
                 gt_ids[pos_inds] = gt_inds_over_thresh.int()
+
+            # === 方向二：点云辅助的 anchor 样本选择 ===
+            # 对小目标类别 (Ped/Cyc): 当 anchor 与某 GT 的 IoU 处于 [low_iou, matched_threshold)
+            # 之间时, 若该 anchor 位置有足够的点云密度, 说明该处确有真实目标,
+            # 则也判为正样本——弥补小目标点云稀疏导致的 IoU 匹配漏检。
+            if use_density and anchor_density is not None and len(gt_boxes) > 0:
+                low_pos = (anchor_to_gt_max >= self.density_low_iou) & (anchor_to_gt_max < matched_threshold)
+                density_ok = anchor_density >= self.density_min_points
+                density_pos_inds = (low_pos & density_ok).nonzero()[:, 0]
+                self.density_aided_positives += len(density_pos_inds)
+                if len(density_pos_inds) > 0:
+                    gt_inds_density = anchor_to_gt_argmax[density_pos_inds]
+                    labels[density_pos_inds] = gt_classes[gt_inds_density]
+                    if gt_index_map is not None:
+                        gt_ids[density_pos_inds] = gt_index_map[gt_inds_density.long()].int()
+                    else:
+                        gt_ids[density_pos_inds] = gt_inds_density.int()
+
             bg_inds = (anchor_to_gt_max < unmatched_threshold).nonzero()[:, 0]
         else:
             bg_inds = torch.arange(num_anchors, device=anchors.device)
