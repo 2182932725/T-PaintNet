@@ -87,29 +87,46 @@ class AnchorHeadTemplate(nn.Module):
         return target_assigner
 
     def build_losses(self, losses_cfg):
-        # v7 方向: Class-adaptive Focal Loss 支持
-        # 如果 config 里 FOCAL_ALPHA 是 list, 用 ClassAdaptiveSigmoidFocalLoss (per-class alpha/gamma)
+        # v10 方向: 尺度感知 Focal Loss (优先级最高)
+        # v7 方向: Class-adaptive Focal Loss
         # 否则回退到原 SigmoidFocalClassificationLoss (标量 alpha)
-        focal_alpha = losses_cfg.get('FOCAL_ALPHA', 0.25)
-        focal_gamma = losses_cfg.get('FOCAL_GAMMA', 2.0)
-        if isinstance(focal_alpha, (list, tuple)):
-            gamma_list = focal_gamma if isinstance(focal_gamma, (list, tuple)) else None
-            gamma_default = focal_gamma if isinstance(focal_gamma, (int, float)) else 2.0
+        scale_cfg = losses_cfg.get('SCALE_AWARE_FOCAL', None)
+        if scale_cfg is not None and scale_cfg.get('ENABLED', False):
             self.add_module(
                 'cls_loss_func',
-                loss_utils.ClassAdaptiveSigmoidFocalLoss(
-                    alpha_list=list(focal_alpha),
-                    gamma_list=gamma_list,
-                    gamma_default=float(gamma_default),
+                loss_utils.ScaleAwareSigmoidFocalLoss(
+                    alpha_base=list(scale_cfg.get('ALPHA_BASE', [0.25, 0.5, 0.5])),
+                    gamma_base=float(scale_cfg.get('GAMMA_BASE', 2.0)),
+                    anchor_sizes=scale_cfg.get('ANCHOR_SIZES', None),
+                    scale_power=float(scale_cfg.get('SCALE_POWER', 0.5)),
+                    gamma_clip=tuple(scale_cfg.get('GAMMA_CLIP', [1.0, 4.0])),
                 )
             )
+            print(f"[AnchorHead] ScaleAwareSigmoidFocalLoss enabled, "
+                  f"scale={list(self.cls_loss_func.scale_per_class.cpu().numpy())}, "
+                  f"alpha={list(self.cls_loss_func.alpha_per_class.cpu().numpy())}, "
+                  f"gamma={list(self.cls_loss_func.gamma_per_class.cpu().numpy())}")
         else:
-            self.add_module(
-                'cls_loss_func',
-                loss_utils.SigmoidFocalClassificationLoss(
-                    alpha=float(focal_alpha), gamma=float(focal_gamma)
+            focal_alpha = losses_cfg.get('FOCAL_ALPHA', 0.25)
+            focal_gamma = losses_cfg.get('FOCAL_GAMMA', 2.0)
+            if isinstance(focal_alpha, (list, tuple)):
+                gamma_list = focal_gamma if isinstance(focal_gamma, (list, tuple)) else None
+                gamma_default = focal_gamma if isinstance(focal_gamma, (int, float)) else 2.0
+                self.add_module(
+                    'cls_loss_func',
+                    loss_utils.ClassAdaptiveSigmoidFocalLoss(
+                        alpha_list=list(focal_alpha),
+                        gamma_list=gamma_list,
+                        gamma_default=float(gamma_default),
+                    )
                 )
-            )
+            else:
+                self.add_module(
+                    'cls_loss_func',
+                    loss_utils.SigmoidFocalClassificationLoss(
+                        alpha=float(focal_alpha), gamma=float(focal_gamma)
+                    )
+                )
         reg_loss_name = 'WeightedSmoothL1Loss' if losses_cfg.get('REG_LOSS_TYPE', None) is None \
             else losses_cfg.REG_LOSS_TYPE
         self.add_module(

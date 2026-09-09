@@ -147,6 +147,93 @@ class ClassAdaptiveSigmoidFocalLoss(nn.Module):
         return loss * weights
 
 
+class ScaleAwareSigmoidFocalLoss(nn.Module):
+    """
+    v10 方向 (尺度感知 Focal Loss):
+        在 v7 Class-adaptive Focal Loss 基础上, 引入"目标尺度"这个物理先验,
+        让 alpha 和 gamma 都按目标尺寸(anchor BEV 面积)自适应缩放。
+
+        动机 (小目标增强):
+            小目标 (Pedestrian/Cyclist) 的 anchor 面积远小于 Car, 导致:
+            (1) 小目标的正样本 IoU 天然偏低, 匹配更困难;
+            (2) 小目标点云稀疏, 分类更困难 (难例更多)。
+            因此, 面积小的类别应该获得更大的 alpha (正样本权重) 和更大的 gamma
+            (难例挖掘强度), 而不是像 v7 那样仅靠人工设定 per-class alpha。
+
+        论文依据:
+            - "Improving Small Object Detection with Area-Scaled and Dynamic Focal Loss" (IEEE 2025)
+              提出 Inverse Quadratic Scaling (面积倒数平方缩放) 处理尺度不平衡。
+            - "Tiny Focal Loss" (2025), "Scale-Adaptive Loss" (arXiv 2025) 同类思想。
+
+        公式:
+            area_c = anchor_w_c * anchor_l_c                    # 每类 anchor 的 BEV 面积
+            scale_c = sqrt(min_area / area_c)                   # 尺度因子 (小目标 > 1)
+            alpha_c = alpha_base_c * scale_c                    # 面积缩放 alpha
+            gamma_c = gamma_base_c * scale_c                    # 尺度自适应 gamma
+            FL = -alpha_c * (1-p_t)^gamma_c * log(p_t)
+
+        config (LOSS_CONFIG 下):
+            SCALE_AWARE_FOCAL:
+                ENABLED: True
+                ALPHA_BASE: [0.25, 0.5, 0.5]      # 基础 alpha (沿用 v7)
+                GAMMA_BASE: 2.0                     # 基础 gamma
+                ANCHOR_SIZES: [[3.9, 1.6], [0.8, 0.6], [1.76, 0.6]]   # 每类 anchor 的 BEV 尺寸 (w, l)
+                SCALE_POWER: 0.5                    # 面积缩放的幂 (0.5=平方根, 1.0=线性)
+                GAMMA_CLIP: [1.0, 4.0]              # gamma 缩放后的裁剪范围
+    """
+    def __init__(self, alpha_base, gamma_base=2.0, anchor_sizes=None,
+                 scale_power=0.5, gamma_clip=(1.0, 4.0)):
+        super(ScaleAwareSigmoidFocalLoss, self).__init__()
+        assert isinstance(alpha_base, (list, tuple)), "alpha_base must be list"
+        self.num_class = len(alpha_base)
+
+        # 每类 anchor 的 BEV 面积 (w * l)
+        if anchor_sizes is None:
+            # 默认 KITTI PointPillars anchor 尺寸
+            anchor_sizes = [[3.9, 1.6], [0.8, 0.6], [1.76, 0.6]]
+        areas = np.array([w * l for w, l in anchor_sizes], dtype=np.float32)  # (C,)
+        min_area = areas.min()
+
+        # 尺度因子: 小目标 (面积小) -> scale 大
+        scale = np.power(min_area / np.maximum(areas, 1e-6), scale_power)     # (C,)
+        self.register_buffer('scale_per_class', torch.tensor(scale, dtype=torch.float32))
+
+        # 面积缩放 alpha: alpha_c = alpha_base_c * scale_c
+        alpha_tensor = torch.tensor(alpha_base, dtype=torch.float32) * self.scale_per_class
+        self.register_buffer('alpha_per_class', alpha_tensor)
+
+        # 尺度自适应 gamma: gamma_c = gamma_base * scale_c, 并裁剪
+        gamma_tensor = torch.tensor(float(gamma_base), dtype=torch.float32) * self.scale_per_class
+        gamma_tensor = torch.clamp(gamma_tensor, min=gamma_clip[0], max=gamma_clip[1])
+        self.register_buffer('gamma_per_class', gamma_tensor)
+
+    @staticmethod
+    def sigmoid_cross_entropy_with_logits(input: torch.Tensor, target: torch.Tensor):
+        loss = torch.clamp(input, min=0) - input * target + \
+               torch.log1p(torch.exp(-torch.abs(input)))
+        return loss
+
+    def forward(self, input: torch.Tensor, target: torch.Tensor, weights: torch.Tensor):
+        C = input.shape[-1]
+        assert C == self.num_class, f"num_class mismatch: input C={C}, loss C={self.num_class}"
+        alpha_c = self.alpha_per_class.to(input.device).view(1, 1, C)
+        gamma_c = self.gamma_per_class.to(input.device).view(1, 1, C)
+
+        pred_sigmoid = torch.sigmoid(input)
+        alpha_weight = target * alpha_c + (1 - target) * (1 - alpha_c)
+        pt = target * (1.0 - pred_sigmoid) + (1.0 - target) * pred_sigmoid
+        focal_weight = alpha_weight * torch.pow(pt, gamma_c)
+
+        bce_loss = self.sigmoid_cross_entropy_with_logits(input, target)
+        loss = focal_weight * bce_loss
+
+        if weights.shape.__len__() == 2 or \
+                (weights.shape.__len__() == 1 and target.shape.__len__() == 2):
+            weights = weights.unsqueeze(-1)
+        assert weights.shape.__len__() == loss.shape.__len__()
+        return loss * weights
+
+
 class WeightedSmoothL1Loss(nn.Module):
     """
     Code-wise Weighted Smooth L1 Loss modified based on fvcore.nn.smooth_l1_loss
