@@ -84,6 +84,12 @@ class PointPillar(Detector3DTemplate):
             loss = loss + text_cls_loss
             tb_dict['loss_text_cls'] = text_cls_loss.item()
 
+        # ------ 创新点1: 类别原型对齐 loss (由 mm_fusion 计算并写入 batch_dict) ------
+        if 'class_proto_loss' in batch_dict:
+            proto_loss = batch_dict['class_proto_loss']
+            loss = loss + proto_loss
+            tb_dict['loss_class_proto'] = proto_loss.item()
+
         # ------ v6 方案β: InfoNCE contrastive loss ------
         if (self.contrastive_loss_weight > 0
                 and 'text_sentence_features' in batch_dict

@@ -177,6 +177,25 @@ class MMFusion(nn.Module):
         # 输出投影: d_model → input_channels (保持通道数)
         self.out_proj = nn.Linear(d_model, input_channels)
 
+        # === 创新点1: 类别原型对齐 (Class-Prototype Alignment) ===
+        # 为 Car/Ped/Cyc 各维护一个可学习的类别原型 (d_model 维),
+        # 训练时让前景 cell 的融合特征向其 GT 类别的原型对齐、远离其他类别原型,
+        # 强化小目标(尤其 Cyclist)的类别语义, 弥补点云稀疏。
+        # 关键区别: 相比 v6 的无类别 InfoNCE, 这里用 _build_cls_target 提供精确的
+        # GT 类别标签, 做"类别感知"的精细对齐。
+        proto_cfg = model_cfg.get('CLASS_PROTO_ALIGN', None)
+        self.proto_align_enabled = bool(proto_cfg.get('ENABLED', False)) if proto_cfg else False
+        self.proto_align_loss_weight = float(proto_cfg.get('LOSS_WEIGHT', 1.0)) if proto_cfg else 1.0
+        self.proto_align_temperature = float(proto_cfg.get('TEMPERATURE', 0.1)) if proto_cfg else 0.1
+        proto_num_class = int(model_cfg.get('TEXT_CLS_NUM_CLASS', 3))
+        if self.proto_align_enabled:
+            # 每类一个可学习原型, 用小的随机初始化 (训练中逐步学到各类别的语义中心)
+            self.class_proto = nn.Parameter(
+                torch.randn(proto_num_class, d_model) * 0.01
+            )
+            print(f"[MMFusion] Class-Prototype Alignment enabled, "
+                  f"loss_weight={self.proto_align_loss_weight}, temp={self.proto_align_temperature}")
+
         # === 方案三 前景 head:1x1 Conv 预测每像素前景概率 ===
         if self.use_topk_sparse:
             # 输入是投影后的 d_model 特征 (Bxd_modelxHsxWs)
@@ -569,6 +588,40 @@ class MMFusion(nn.Module):
         else:
             out_seq = self.out_proj(q_seq)  # (B, Hs*Ws, C)
             batch_dict['fused_bev_seq'] = q_seq  # (B, Hs*Ws, d_model)
+
+        # === 创新点1: 类别原型对齐 loss ===
+        # 让前景 cell 的融合特征向其 GT 类别的原型对齐、远离其他类别原型。
+        # 用小目标(Cyc/Ped)的类别原型强化其语义, 弥补点云稀疏。
+        if (self.training and self.proto_align_enabled
+                and 'gt_boxes' in batch_dict):
+            fused_seq = batch_dict['fused_bev_seq']  # (B, Hs*Ws, d_model)
+            pcr = batch_dict.get('point_cloud_range', None)
+            if pcr is None:
+                pcr = getattr(self, '_point_cloud_range', None)
+            if pcr is not None:
+                with torch.no_grad():
+                    cls_target = self._build_cls_target(
+                        batch_dict['gt_boxes'], Hs, Ws, pcr, num_orig_gt=num_orig_gt
+                    )  # (B, Hs, Ws) long, 0=bg
+                cls_flat = cls_target.flatten(1)  # (B, Hs*Ws)
+                fg_mask = cls_flat > 0  # 只在前景 cell 计算
+
+                if fg_mask.any():
+                    # 前景 cell 的特征
+                    fg_feat = fused_seq[fg_mask]  # (N_fg, d_model)
+                    # 归一化
+                    fg_feat_n = F.normalize(fg_feat, dim=-1)
+                    proto_n = F.normalize(self.class_proto, dim=-1)  # (3, d_model)
+
+                    # 相似度: (N_fg, 3)
+                    logits = fg_feat_n @ proto_n.t() / self.proto_align_temperature
+
+                    # GT 类别 (1-based -> 0-based)
+                    target = cls_flat[fg_mask] - 1  # (N_fg,), 0/1/2
+
+                    # InfoNCE 对比损失: 正样本 = 其 GT 类别原型, 负样本 = 其他类别原型
+                    proto_loss = F.cross_entropy(logits, target)
+                    batch_dict['class_proto_loss'] = proto_loss * self.proto_align_loss_weight
 
         # === v5 方向C: 文本辅助分类 loss ===
         # 在 fused_bev_seq (d_model) 上加分类头, 强制融合特征包含"类别可分性"
