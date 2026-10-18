@@ -1,0 +1,27 @@
+{
+  "loss_total": {
+    "baseline": 0.2783,
+    "Ours": 0.2765,
+    "delta_pct": -0.64
+  },
+  "loss_cls": {
+    "baseline": 0.0582,
+    "Ours": 0.0611,
+    "delta_pct": 5.1
+  },
+  "loss_loc": {
+    "baseline": 0.2007,
+    "Ours": 0.196,
+    "delta_pct": -2.35
+  },
+  "loss_dir": {
+    "baseline": 0.0164,
+    "Ours": 0.0159,
+    "delta_pct": -2.9
+  },
+  "loss_text": {
+    "baseline": 0.0062,
+    "Ours": 0.007,
+    "delta_pct": 13.77
+  }
+}
