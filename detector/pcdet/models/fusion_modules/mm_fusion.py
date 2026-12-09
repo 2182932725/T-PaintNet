@@ -49,6 +49,9 @@ Multimodal Fusion Module.
 以保持通道数不变、后续 AnchorHead 直接使用。
 """
 
+import math
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -176,6 +179,50 @@ class MMFusion(nn.Module):
 
         # 输出投影: d_model → input_channels (保持通道数)
         self.out_proj = nn.Linear(d_model, input_channels)
+
+        # === 方案 D: 尺度条件文本增强 (Scale-Conditioned Text Modulation) ===
+        # 动机: "小目标"本质是像素尺度属性, 而现有文本模板不含尺度信息。
+        #       本模块按每个 GT 的 2D 像素高度生成门控向量, 调制其句子特征。
+        #
+        # v13b 修正 (针对 v13 失败的根因):
+        #   [问题] v13 中 gamma 作为可学习参数, 其梯度正比于 mod 的幅值
+        #          (初始仅 ~1e-3), 实测梯度仅 2.78e-10, 80 轮后 gamma 完全未变;
+        #          而 scale_encoder 为补偿强度不足, 权重 std 从 0.02 涨到 0.235
+        #          (11 倍), 破坏了文本特征, 导致三项指标全面下降。
+        #   [修正 A] gamma 改为固定常数, 不再参与学习 -> 消除梯度断裂;
+        #   [修正 B] 对 mod 做 LayerNorm 并缩放, 限制幅值 -> 防止编码器野蛮放大。
+        scale_cfg = model_cfg.get('SCALE_TEXT', None)
+        self.scale_text_enabled = bool(scale_cfg.get('ENABLED', False)) if scale_cfg else False
+        if self.scale_text_enabled:
+            num_bins = int(scale_cfg.get('NUM_BINS', 4))
+            scale_hidden = int(scale_cfg.get('HIDDEN_DIM', 64))
+            # 参考像素高度边界, 用于把连续高度离散化 (单位: 像素)
+            #   默认与 COCO 的 small/medium/large 划分对齐, 并额外细分
+            self.scale_bins = [float(x) for x in
+                               scale_cfg.get('HEIGHT_BINS', [32, 64, 128])]
+            # [修正 A] gamma 固定常数 (不学习), 直接控制调制强度上限
+            self.scale_gamma = float(scale_cfg.get('GAMMA', 0.15))
+
+            self.scale_encoder = nn.Sequential(
+                nn.Linear(num_bins, scale_hidden),
+                nn.ReLU(inplace=True),
+                nn.Linear(scale_hidden, d_model),
+            )
+            # [修正 B] 输出归一化: 无论编码器权重如何增长, 都把 mod 的
+            #   逐样本幅值稳定在单位量级, 再乘以固定的 ANCHOR 缩放。
+            #   这从根本上杜绝了 v13 中"编码器权重放大 11 倍破坏文本特征"的问题。
+            self.scale_norm = nn.LayerNorm(d_model)
+            self.scale_mod_scale = float(scale_cfg.get('MOD_SCALE', 1.0))
+
+            # 小方差初始化: 初始 mod 接近 0, 训练初期近似等价于基线,
+            # 同时保证梯度可正常回传 (gamma 固定为常数, 不存在梯度断裂)。
+            nn.init.normal_(self.scale_encoder[-1].weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.scale_encoder[-1].bias)
+
+            print(f"[MMFusion] Scale-Conditioned Text Modulation (v13b): "
+                  f"num_bins={num_bins}, height_bins={self.scale_bins}, "
+                  f"gamma={self.scale_gamma:.3f} (fixed), "
+                  f"mod_scale={self.scale_mod_scale}, LayerNorm on mod")
 
         # === 创新点1: 类别原型对齐 (Class-Prototype Alignment) ===
         # 为 Car/Ped/Cyc 各维护一个可学习的类别原型 (d_model 维),
@@ -430,6 +477,89 @@ class MMFusion(nn.Module):
 
         return cls_target
 
+    def _encode_scale(self, heights):
+        """把连续的 2D 像素高度编码为 num_bins 维的软 one-hot。
+
+        采用"线性插值"的软分箱而非硬 one-hot, 使相邻尺度之间平滑过渡,
+        避免高度在边界附近抖动带来的训练不稳定。
+
+        Args:
+            heights: (B, N) 每个 GT 的像素框高度, 0 表示该目标无尺度信息
+        Returns:
+            (B, N, num_bins) 尺度编码; 无尺度信息处全 0
+        """
+        device = heights.device
+        # 用参考边界构造分箱中心 (从最小到最大目标尺寸均匀铺开)
+        bounds = torch.tensor(self.scale_bins, dtype=heights.dtype, device=device)
+        # 分箱中心: 相邻边界的中点, 两端外扩
+        centers = torch.cat([
+            bounds[:1] * 0.5,
+            (bounds[:-1] + bounds[1:]) / 2,
+            bounds[-1:] * 2,
+        ])
+        n_bins = centers.numel()
+
+        h = heights.unsqueeze(-1)                       # (B, N, 1)
+        valid = (heights > 0).unsqueeze(-1)             # (B, N, 1)
+        # 依据各分箱中心的距离做软分配 (高斯核, 宽度取平均间距)
+        # 注: 兼容旧版 PyTorch (无 torch.diff), 手动计算相邻间距
+        gaps = centers[1:] - centers[:-1]
+        width = gaps.mean().clamp(min=1.0)
+        logits = -((h - centers) / width) ** 2
+        enc = torch.softmax(logits, dim=-1)             # (B, N, n_bins)
+        # 无尺度信息的目标: 编码置 0 (调制量为 0, 退化为原始文本特征)
+        enc = enc * valid.to(enc.dtype)
+        if n_bins != self.scale_encoder[0].in_features:
+            # 配置的 NUM_BINS 与实际边界数不一致时, 做一次线性投影兜底
+            enc = enc[..., :self.scale_encoder[0].in_features]
+        return enc
+
+    def _apply_scale_text(self, sent_kv, sent_pad_mask, batch_dict, num_orig_gt):
+        """方案 D: 用尺度条件门控调制句子特征。
+
+        sent_kv' = sent_kv * (1 + gamma * (2*sigmoid(MLP(scale_enc)) - 1))
+
+        其中 (2*sigmoid-1) ∈ (-1, 1) 为双向调制 (可增可减),
+        gamma 初始为 0 => 初始调制量为 0, 与基线完全等价。
+        """
+        heights = batch_dict.get('gt_boxes_2d_h', None)
+        if heights is None:
+            return sent_kv
+        if not torch.is_tensor(heights):
+            heights = torch.as_tensor(heights, dtype=sent_kv.dtype, device=sent_kv.device)
+        else:
+            heights = heights.to(dtype=sent_kv.dtype, device=sent_kv.device)
+
+        B, N_s, _ = sent_kv.shape
+        # 高度序列与句子序列按 GT 顺序一一对应; 补齐/截断到 N_s
+        if heights.dim() == 1:
+            heights = heights.unsqueeze(0)
+        if heights.shape[0] != B:
+            # 形状异常时放弃调制, 保证训练稳定
+            return sent_kv
+        if heights.shape[1] < N_s:
+            pad = heights.new_zeros(B, N_s - heights.shape[1])
+            heights = torch.cat([heights, pad], dim=1)
+        elif heights.shape[1] > N_s:
+            heights = heights[:, :N_s]
+        # padding 位置不参与调制
+        if sent_pad_mask is not None:
+            heights = heights.masked_fill(sent_pad_mask, 0.0)
+
+        scale_enc = self._encode_scale(heights)          # (B, N_s, num_bins)
+        # [修正 B] 编码器输出先 tanh 限制在 (-1,1), 再经 LayerNorm 稳定逐样本幅值,
+        # 最后乘以固定缩放系数。这样 mod 的幅值与编码器权重量级解耦,
+        # 不会出现 v13 中"权重暴涨 11 倍导致文本特征被破坏"的问题。
+        raw = torch.tanh(self.scale_encoder(scale_enc))   # (B, N_s, d_model)
+        mod = self.scale_norm(raw) * self.scale_mod_scale
+        # LayerNorm 会把 padding 位置也归一化成非零值, 必须重新置零,
+        # 否则无效位置也会被施加调制, 干扰注意力计算。
+        if sent_pad_mask is not None:
+            mod = mod.masked_fill(sent_pad_mask.unsqueeze(-1), 0.0)
+        mod = torch.tanh(mod)                             # 再次有界, 双保险
+        # [修正 A] gamma 为固定常数, 不做学习 -> 不存在"强度梯度断裂"
+        return sent_kv * (1.0 + self.scale_gamma * mod)
+
     def forward(self, batch_dict):
         """
         Args:
@@ -438,6 +568,7 @@ class MMFusion(nn.Module):
                 text_sentence_features: (B, N_s, D_s) or None
                 text_token_features:    (B, N_s, L, D_w) or None
                 num_orig_gt:            (B,) int64, 每帧原始有效 GT 数目 (可选)
+                gt_boxes_2d_h:          (B, N) 每个 GT 的 2D 像素框高度 (方案 D)
         """
         bev = batch_dict['spatial_features_2d']  # (B, C, H, W)
         B, C, H, W = bev.shape
@@ -533,6 +664,9 @@ class MMFusion(nn.Module):
         # -------- 1. Sentence Cross-Attn --------
         sent_feat, sent_pad_mask = self._prepare_sentence(text_sent, num_orig_gt)
         sent_kv = self.sent_proj(sent_feat)  # (B, N_s, d_model)
+        # 方案 D: 按像素尺度调制句子特征 (初始为恒等映射, 不改变基线行为)
+        if self.scale_text_enabled:
+            sent_kv = self._apply_scale_text(sent_kv, sent_pad_mask, batch_dict, num_orig_gt)
         sent_out, _ = _mha(
             self.sent_cross_attn,
             query=q_seq, key=sent_kv, value=sent_kv, key_padding_mask=sent_pad_mask

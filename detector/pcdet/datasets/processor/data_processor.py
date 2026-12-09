@@ -44,6 +44,13 @@ class DataProcessor(object):
                         tt = data_dict['text_token_features']
                         if len(tt) >= len(orig_mask):
                             data_dict['text_token_features'] = tt[:len(orig_mask)][orig_mask]
+                    # 方案 D: gt_boxes_2d_h 与 gt_boxes 严格一一对应,
+                    # 但长度为过滤后的 GT 总数 (含 gt_sampling 新增的目标),
+                    # 因此直接对前 len(mask) 位做同样的 mask 即可。
+                    if 'gt_boxes_2d_h' in data_dict:
+                        gh = data_dict['gt_boxes_2d_h']
+                        if len(gh) >= len(mask):
+                            data_dict['gt_boxes_2d_h'] = gh[:len(mask)][mask]
                     # 更新 num_orig_gt
                     new_n_orig = int(orig_mask.sum())
                     data_dict['num_orig_gt'] = np.array(new_n_orig, dtype=np.int64)

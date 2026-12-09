@@ -168,6 +168,21 @@ class DataBaseSampler(object):
         gt_names = np.concatenate([gt_names, sampled_gt_names], axis=0)
         gt_boxes = np.concatenate([gt_boxes, sampled_gt_boxes], axis=0)
         data_dict['gt_boxes'] = gt_boxes
+
+        # 方案 D: gt_boxes_2d_h 需与 gt_boxes 保持等长。
+        # 采样新增的目标没有真实图像投影, 补 0 表示"无尺度信息",
+        # 模型端会据此跳过尺度调制 (退化为原始文本特征)。
+        if 'gt_boxes_2d_h' in data_dict:
+            gh = np.asarray(data_dict['gt_boxes_2d_h'], dtype=np.float32).reshape(-1)
+            n_gt_before = len(gh)
+            n_gt_after = gt_boxes.shape[0]
+            if n_gt_after > n_gt_before:
+                gh = np.concatenate(
+                    [gh, np.zeros(n_gt_after - n_gt_before, dtype=np.float32)], axis=0
+                )
+            elif n_gt_after < n_gt_before:
+                gh = gh[:n_gt_after]
+            data_dict['gt_boxes_2d_h'] = gh
         data_dict['gt_names'] = gt_names
         data_dict['points'] = points
         return data_dict

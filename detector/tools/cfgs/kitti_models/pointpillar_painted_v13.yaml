@@ -1,0 +1,222 @@
+CLASS_NAMES: ['Car', 'Pedestrian', 'Cyclist']
+
+# v13: 方案 D —— 尺度条件文本增强 (Scale-Conditioned Text Modulation)
+#
+# 动机 (来自像素级分桶评估的实证):
+#   按 2D 框高度分桶统计发现, Cyclist 在真正的小目标区间 (h < 32 像素) 召回率
+#   仅 32.8%, 是所有桶中最低; 而现有文本模板只描述"距离/方位/朝向", 不含尺度信息,
+#   因此文本分支无法区分大目标与小目标。
+#
+# 做法:
+#   1) 数据集侧把每个 GT 的 3D 框投影到图像, 得到 2D 像素框高度 (gt_boxes_2d_h);
+#   2) 融合模块把连续高度软编码为 4 档, 经两层 MLP 生成 d_model 维门控,
+#      对句子特征做调制: sent_kv' = sent_kv * (1 + gamma * tanh(MLP(scale_enc)))
+#   3) gamma 为可学习标量, 初值 0.1 (gamma_max=0.5), 初始调制幅度 < 1%,
+#      保证训练初期与基线几乎等价。
+#
+# 规避的历史教训:
+#   - v12 (强原型约束) 导致 Cyclist 特征坍缩 (83 -> 42):
+#     本方案不含对比/对齐损失, 仅做有界门控调制, 不产生强拉扯梯度;
+#   - 零初始化会阻断调制网络梯度: 实测确认后改用小方差初始化 + 非零 gamma。
+#
+# 其他 (FOCAL_ALPHA=[0.25,0.5,0.5], D_MODEL=128, DOWN_STRIDE=4, USE_WORD_BRANCH=False,
+#      TEXT_LOSS_WEIGHT=0.5, BS_per_gpu=2, 80ep) 与 v7 完全一致 —— 保证单变量可比。
+
+DATA_CONFIG:
+    _BASE_CONFIG_: cfgs/dataset_configs/painted_kitti_dataset_text.yaml
+    POINT_CLOUD_RANGE: [0, -39.68, -3, 69.12, 39.68, 1]
+    DATA_PROCESSOR:
+        - NAME: mask_points_and_boxes_outside_range
+          REMOVE_OUTSIDE_BOXES: True
+
+        - NAME: shuffle_points
+          SHUFFLE_ENABLED: {
+            'train': True,
+            'test': False
+          }
+
+        - NAME: transform_points_to_voxels
+          VOXEL_SIZE: [0.16, 0.16, 4]
+          MAX_POINTS_PER_VOXEL: 32
+          MAX_NUMBER_OF_VOXELS: {
+            'train': 16000,
+            'test': 40000
+          }
+    DATA_AUGMENTOR:
+        DISABLE_AUG_LIST: ['placeholder']
+        AUG_CONFIG_LIST:
+            - NAME: gt_sampling
+              USE_ROAD_PLANE: True
+              DB_INFO_PATH:
+                  - /data/data_ext2/cyw/bevfusion/pointpainting/PointPainting-main/detector/data/kitti/kitti_dbinfos_train.pkl
+              PREPARE: {
+                 filter_by_min_points: ['Car:5', 'Pedestrian:5', 'Cyclist:5'],
+                 filter_by_difficulty: [-1],
+              }
+
+              SAMPLE_GROUPS: ['Car:15','Pedestrian:15', 'Cyclist:15']
+              NUM_POINT_FEATURES: 8
+              DATABASE_WITH_FAKELIDAR: False
+              REMOVE_EXTRA_WIDTH: [0.0, 0.0, 0.0]
+              LIMIT_WHOLE_SCENE: False
+
+            - NAME: random_world_flip
+              ALONG_AXIS_LIST: ['x']
+
+            - NAME: random_world_rotation
+              WORLD_ROT_ANGLE: [-0.78539816, 0.78539816]
+
+            - NAME: random_world_scaling
+              WORLD_SCALE_RANGE: [0.95, 1.05]
+
+MODEL:
+    NAME: PointPillar
+
+    VFE:
+        NAME: PillarVFE
+        WITH_DISTANCE: False
+        USE_ABSLOTE_XYZ: True
+        USE_NORM: True
+        NUM_FILTERS: [64]
+
+    MAP_TO_BEV:
+        NAME: PointPillarScatter
+        NUM_BEV_FEATURES: 64
+
+    BACKBONE_2D:
+        NAME: BaseBEVBackbone
+        LAYER_NUMS: [3, 5, 5]
+        LAYER_STRIDES: [2, 2, 2]
+        NUM_FILTERS: [64, 128, 256]
+        UPSAMPLE_STRIDES: [1, 2, 4]
+        NUM_UPSAMPLE_FILTERS: [128, 128, 128]
+
+    # ========= 保持与纯 sent 融合完全一致的 mm_fusion =========
+    MM_FUSION:
+        NAME: MMFusion
+        D_MODEL: 128
+        TEXT_DIM: 384
+        WORD_DIM: 768
+        NUM_HEADS: 4
+        DROPOUT: 0.1
+        USE_WORD_BRANCH: False
+        DOWN_STRIDE: 4
+        USE_TOPK_SPARSE: False
+        TEXT_CLS_LOSS_WEIGHT: 0.0    # 不用 v5 的 CE 辅助头
+        # === 方案 D: 尺度条件文本增强 (Scale-Conditioned Text Modulation) ===
+        # 不含任何对比/对齐损失, 仅按像素尺度对句子特征做有界门控调制。
+        SCALE_TEXT:
+            ENABLED: True
+            NUM_BINS: 4                    # 尺度软编码档数
+            HIDDEN_DIM: 64                 # 门控 MLP 隐层
+            HEIGHT_BINS: [32, 64, 128]     # 分档边界(像素), 对齐 COCO 小/中/大
+            # [v13b 修正 A] gamma 改为固定常数, 不再作为可学习参数。
+            #   原因: v13 中 gamma 梯度仅 ~1e-10 (正比于 mod 幅值), 80 轮完全未变,
+            #   而编码器为补偿强度不足权重暴涨 11 倍, 破坏文本特征。
+            GAMMA: 0.15
+            # [v13b 修正 B] 调制量经 LayerNorm 稳定逐样本幅值后再缩放,
+            #   使 mod 的幅值与编码器权重量级解耦, 防止野蛮放大。
+            #   注意: LayerNorm 输出为 ~1 的量级, 因此这里需取小值 0.1,
+            #   使初始调制幅度约 gamma*0.1 ≈ 1.5%, 保证训练初期接近基线。
+            MOD_SCALE: 0.1
+
+    TEXT_LOSS_WEIGHT: 0.5             # 保留 alignment loss
+    # 不启用 v5 方向 B (TEXT_LOSS_CLASS_WEIGHT)
+    # 不启用 v6 InfoNCE (TEXT_CONTRASTIVE_LOSS_WEIGHT=0)
+
+    DENSE_HEAD:
+        NAME: AnchorHeadSingle
+        CLASS_AGNOSTIC: False
+
+        USE_DIRECTION_CLASSIFIER: True
+        DIR_OFFSET: 0.78539
+        DIR_LIMIT_OFFSET: 0.0
+        NUM_DIR_BINS: 2
+
+        ANCHOR_GENERATOR_CONFIG: [
+            {
+                'class_name': 'Car',
+                'anchor_sizes': [[3.9, 1.6, 1.56]],
+                'anchor_rotations': [0, 1.57],
+                'anchor_bottom_heights': [-1.78],
+                'align_center': False,
+                'feature_map_stride': 2,
+                'matched_threshold': 0.6,
+                'unmatched_threshold': 0.45
+            },
+            {
+                'class_name': 'Pedestrian',
+                'anchor_sizes': [[0.8, 0.6, 1.73]],
+                'anchor_rotations': [0, 1.57],
+                'anchor_bottom_heights': [-0.6],
+                'align_center': False,
+                'feature_map_stride': 2,
+                'matched_threshold': 0.5,
+                'unmatched_threshold': 0.35
+            },
+            {
+                'class_name': 'Cyclist',
+                'anchor_sizes': [[1.76, 0.6, 1.73]],
+                'anchor_rotations': [0, 1.57],
+                'anchor_bottom_heights': [-0.6],
+                'align_center': False,
+                'feature_map_stride': 2,
+                'matched_threshold': 0.5,
+                'unmatched_threshold': 0.35
+            }
+        ]
+
+        TARGET_ASSIGNER_CONFIG:
+            NAME: AxisAlignedTargetAssigner
+            POS_FRACTION: -1.0
+            SAMPLE_SIZE: 512
+            NORM_BY_NUM_EXAMPLES: False
+            MATCH_HEIGHT: False
+            BOX_CODER: ResidualCoder
+
+        LOSS_CONFIG:
+            # === v7: Class-adaptive Focal Loss ===
+            FOCAL_ALPHA: [0.25, 0.5, 0.5]   # Car/Ped/Cyc
+            FOCAL_GAMMA: 2.0                # 保持原值
+            LOSS_WEIGHTS: {
+                'cls_weight': 1.0,
+                'loc_weight': 2.0,
+                'dir_weight': 0.2,
+                'code_weights': [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+            }
+
+    POST_PROCESSING:
+        RECALL_THRESH_LIST: [0.3, 0.5, 0.7]
+        SCORE_THRESH: 0.1
+        OUTPUT_RAW_SCORE: False
+
+        EVAL_METRIC: kitti
+
+        NMS_CONFIG:
+            MULTI_CLASSES_NMS: False
+            NMS_TYPE: nms_gpu
+            NMS_THRESH: 0.01
+            NMS_PRE_MAXSIZE: 4096
+            NMS_POST_MAXSIZE: 500
+
+
+OPTIMIZATION:
+    BATCH_SIZE_PER_GPU: 2
+    NUM_EPOCHS: 80
+
+    OPTIMIZER: adam_onecycle
+    LR: 0.003
+    WEIGHT_DECAY: 0.01
+    MOMENTUM: 0.9
+
+    MOMS: [0.95, 0.85]
+    PCT_START: 0.4
+    DIV_FACTOR: 10
+    DECAY_STEP_LIST: [35, 45]
+    LR_DECAY: 0.1
+    LR_CLIP: 0.0000001
+
+    LR_WARMUP: False
+    WARMUP_EPOCH: 1
+
+    GRAD_NORM_CLIP: 10

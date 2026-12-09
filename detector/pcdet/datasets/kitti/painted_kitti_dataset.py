@@ -64,6 +64,40 @@ class PaintedKittiDataset(DatasetTemplate):
         assert lidar_file.exists()
         return np.fromfile(str(lidar_file), dtype=np.float32).reshape(-1, 4)
 
+    @staticmethod
+    def _compute_2d_heights(gt_boxes_lidar, calib, img_shape):
+        """计算每个 3D 框投影到图像后的像素框高度。
+
+        用于"尺度条件文本增强"(方案 D): 小目标本质是像素尺度属性, 因此把
+        像素高度注入文本分支, 比仅在类别层面加权更符合小目标的定义。
+
+        Args:
+            gt_boxes_lidar: (N, 7) 激光雷达坐标系下的 3D 框
+            calib:          Calibration 对象
+            img_shape:      (H, W) 图像尺寸
+
+        Returns:
+            (N,) float32 像素高度; 投影失败/不可见的框给 0
+        """
+        n = len(gt_boxes_lidar)
+        if n == 0:
+            return np.zeros((0,), dtype=np.float32)
+        try:
+            from pcdet.utils import box_utils
+            boxes_cam = box_utils.boxes3d_lidar_to_kitti_camera(
+                np.asarray(gt_boxes_lidar, dtype=np.float32), calib
+            )
+            boxes_img = box_utils.boxes3d_kitti_camera_to_imageboxes(
+                boxes_cam, calib, image_shape=img_shape
+            )
+            # boxes_img: (N, 4) = [x1, y1, x2, y2]
+            h = (boxes_img[:, 3] - boxes_img[:, 1]).astype(np.float32)
+            h = np.nan_to_num(h, nan=0.0, posinf=0.0, neginf=0.0)
+            return np.clip(h, 0.0, 2000.0)
+        except Exception:
+            # 任何投影异常都不应中断训练, 退化为全 0 (模型端会走"无尺度信息"分支)
+            return np.zeros((n,), dtype=np.float32)
+
     def get_image_shape(self, idx):
         img_file = self.root_split_path / 'image_2' / ('%s.png' % idx)
         assert img_file.exists()
@@ -432,6 +466,14 @@ class PaintedKittiDataset(DatasetTemplate):
                 else:
                     token_feats = list(token_feats)
 
+            # ===== 方案 D: 计算每个 GT 的 2D 像素框高度 =====
+            # 用于"尺度条件文本增强": 把像素尺度信息注入文本分支。
+            # 在 class_names 过滤之前计算, 再随 keep_mask 一起过滤, 保证与
+            # gt_boxes / text_feats 的索引严格一致。
+            gt_boxes_2d_h = self._compute_2d_heights(
+                gt_boxes_lidar, calib, img_shape
+            )
+
             # 2) 先按 class_names 过滤，让 text_feats 与 gt_boxes 索引持续一致
             #(这里做过 filter 后, prepare_data 里的 keep_arrays_by_name 就是 no-op)
             keep_mask = np.array([n in self.class_names for n in gt_names], dtype=bool)
@@ -441,6 +483,8 @@ class PaintedKittiDataset(DatasetTemplate):
                 text_feats = text_feats[keep_mask]
             if token_feats is not None:
                 token_feats = [tf for tf, k in zip(token_feats, keep_mask) if k]
+            if gt_boxes_2d_h is not None:
+                gt_boxes_2d_h = gt_boxes_2d_h[keep_mask]
 
             num_orig_gt = int(len(gt_boxes_lidar))
 
@@ -471,6 +515,11 @@ class PaintedKittiDataset(DatasetTemplate):
             else:
                 input_dict['text_token_features'] = np.zeros((0, 1, WORD_FEAT_DIM), dtype=np.float32)
             input_dict['num_orig_gt'] = np.array(num_orig_gt, dtype=np.int64)
+            # 方案 D: 每个 GT 的 2D 像素框高度 (N,), 与 gt_boxes 一一对应
+            if gt_boxes_2d_h is not None and num_orig_gt > 0:
+                input_dict['gt_boxes_2d_h'] = np.asarray(gt_boxes_2d_h, dtype=np.float32)
+            else:
+                input_dict['gt_boxes_2d_h'] = np.zeros((0,), dtype=np.float32)
 
             road_plane = self.get_road_plane(sample_idx)
             if road_plane is not None:

@@ -213,6 +213,15 @@ class DatasetTemplate(torch_data.Dataset):
                     ret[key] = padded
                 elif key in ['num_orig_gt']:
                     ret[key] = np.stack(val, axis=0).astype(np.int64)
+                # 方案 D: 每个 GT 的 2D 像素高度, 长度 = 该帧 GT 数 (可变), 需 pad
+                elif key in ['gt_boxes_2d_h']:
+                    max_gt = max([len(v) for v in val] + [1])
+                    padded = np.zeros((batch_size, max_gt), dtype=np.float32)
+                    for k in range(batch_size):
+                        cur = np.asarray(val[k], dtype=np.float32).reshape(-1)
+                        if len(cur) > 0:
+                            padded[k, :len(cur)] = cur[:max_gt]
+                    ret[key] = padded
                 else:
                     ret[key] = np.stack(val, axis=0)
             except:
